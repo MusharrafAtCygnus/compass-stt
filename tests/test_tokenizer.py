@@ -25,3 +25,9 @@ def test_timestamps(tokenizer):
     toks = [t] + tokenizer.encode(" Hi") + [tokenizer.timestamp_token(1.5)]
     assert tokenizer.decode_with_timestamps(toks).startswith("<|1.00|>")
     assert tokenizer.decode(toks).strip() == "Hi"
+
+
+def test_suppression_keeps_word_internal_hyphen(tokenizer):
+    ids = set(tokenizer.non_speech_tokens)
+    for t in tokenizer.encode("a well-known fact, isn't it"):
+        assert t not in ids

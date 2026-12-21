@@ -210,13 +210,27 @@ class Tokenizer:
 
     @cached_property
     def non_speech_tokens(self) -> Tuple[int, ...]:
-        """Text tokens that are pure symbols/punctuation, useful to suppress (e.g. ♪, brackets)."""
-        symbols = set('"#()*+/:;<=>@[\\]^_`{|}~「」『』') | {"♪", "♩", "♫", "♬", "♭", "♮", "♯", "-", "--", "---", "''"}
+        """Text tokens that are only symbols (music notes, brackets, ...), useful to suppress.
+
+        As in Whisper, a hyphen or apostrophe *inside* a word ("well-known", "don't")
+        stays allowed; only stand-alone ones (a piece starting with the word marker) are
+        suppressed.
+        """
+        symbols = set('"#()*+/:;<=>@[\\]^_`{|}~\u300c\u300d\u300e\u300f') | set("\u2669\u266a\u266b\u266c\u266d\u266e\u266f")
+        word_internal_ok = {"-", "'"}
         result = set()
         for i in range(self.n_text_tokens):
-            piece = self.sp.IdToPiece(i).replace("\u2581", "")
-            if piece and all(ch in symbols for ch in piece):
+            raw = self.sp.IdToPiece(i)
+            if raw.startswith("<") and raw.endswith(">"):  # <unk>, byte pieces
+                continue
+            piece = raw.replace("\u2581", "")
+            if not piece:
+                continue
+            if all(ch in symbols for ch in piece):
                 result.add(i)
+            elif all(ch in symbols | word_internal_ok for ch in piece) and (
+                    raw.startswith("\u2581") or len(piece) > 1):
+                result.add(i)  # " -", "--", " '", "''"
         return tuple(sorted(result))
 
     # -- encode / decode ----------------------------------------------------
