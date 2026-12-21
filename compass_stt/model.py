@@ -236,9 +236,14 @@ class AudioEncoder(nn.Module):
         mask = None
         attn_mask = None
         if mel_lengths is not None:
-            lengths = self.output_lengths(mel_lengths.to(x.device))
+            lengths = self.output_lengths(mel_lengths)
+            if lengths.device.type == "cpu":  # decide on the host: no GPU synchronisation
+                padded = bool((lengths < t).any())
+                lengths = lengths.to(x.device, non_blocking=True)
+            else:
+                padded = None
             mask = torch.arange(t, device=x.device)[None, :] < lengths[:, None]
-            if not bool(mask.all()):
+            if padded if padded is not None else not bool(mask.all()):
                 attn_mask = mask[:, None, None, :]
                 x = x * mask[..., None].to(x.dtype)
             else:

@@ -371,33 +371,51 @@ def batch_features(audio: torch.Tensor, mel_lengths: torch.Tensor, n_mels: int, 
 
     Per-utterance normalisation matches :func:`log_mel_spectrogram` on the unpadded
     audio; frames past each length are zeroed (as in the CPU collate path).
+
+    Pass ``mel_lengths`` (and ``apply_aug``) as CPU tensors: the SpecAugment masks are then
+    drawn on the CPU and applied in one vectorised step, with no GPU synchronisation.
     """
     mel = log_mel_spectrogram(audio, n_mels=n_mels)  # (B, n_mels, T)
     B, F_, T = mel.shape
-    frames = torch.arange(T, device=mel.device)[None, :]
-    valid = frames < mel_lengths.to(mel.device)[:, None]
+    dev = mel.device
+    lengths_dev = mel_lengths.to(dev, non_blocking=True)
+    frames = torch.arange(T, device=dev)[None, :]
+    valid = frames < lengths_dev[:, None]
     mel = mel * valid[:, None, :]
     if aug is None or (not aug.freq_masks and not aug.time_masks_per_10s):
         return mel
-    dev = mel.device
+    lengths = mel_lengths.cpu().tolist()  # free when already on the CPU
+    use = [True] * B if apply_aug is None else [bool(a) for a in apply_aug.cpu().tolist()]
+    # same random draws, in the same order, as masking one utterance at a time
+    fmask = torch.zeros(B, F_, dtype=torch.bool)
+    tmask = torch.zeros(B, T, dtype=torch.bool)
+    any_mask = False
     for i in range(B):
-        if apply_aug is not None and not bool(apply_aug[i]):
+        if not use[i]:
             continue
-        n = int(mel_lengths[i])
-        fill = mel[i, :, :n].mean()
+        n = int(lengths[i])
         for _ in range(aug.freq_masks):
             w = int(torch.randint(0, aug.freq_width + 1, (1,), generator=generator))
             if w:
                 f0 = int(torch.randint(0, max(1, F_ - w), (1,), generator=generator))
-                mel[i, f0 : f0 + w, :n] = fill
+                fmask[i, f0 : f0 + w] = True
+                any_mask = True
         n_time = int(aug.time_masks_per_10s * n / 1000.0 + float(torch.rand(1, generator=generator)))
         max_w = max(1, int(aug.time_width * n))
         for _ in range(n_time):
             w = int(torch.randint(0, max_w + 1, (1,), generator=generator))
             if w:
                 t0 = int(torch.randint(0, max(1, n - w), (1,), generator=generator))
-                mel[i, :, t0 : t0 + w] = fill
-    return mel
+                tmask[i, t0 : t0 + w] = True
+                any_mask = True
+    if not any_mask:
+        return mel
+    # the fill value is each utterance's mean over its real frames, before any masking
+    fill = mel.sum(dim=(1, 2)) / (lengths_dev.clamp(min=1) * F_).to(mel.dtype)
+    fmask = fmask.to(dev, non_blocking=True)
+    tmask = tmask.to(dev, non_blocking=True)
+    masked = (fmask[:, :, None] & valid[:, None, :]) | tmask[:, None, :]
+    return torch.where(masked, fill[:, None, None], mel)
 
 
 class DurationBatchSampler(Sampler[List[int]]):

@@ -56,12 +56,24 @@ class EMA:
         self.decay = decay
         self.shadow = {k: v.detach().clone().float() for k, v in model.state_dict().items() if v.is_floating_point()}
 
+        self._cache = None
+
     @torch.no_grad()
     def update(self, model: torch.nn.Module, step: int) -> None:
         d = min(self.decay, (1 + step) / (10 + step))
-        for k, v in model.state_dict().items():
-            if k in self.shadow:
-                self.shadow[k].mul_(d).add_(v.detach().float(), alpha=1 - d)
+        key = (id(model), id(self.shadow))
+        if self._cache is None or self._cache[0] != key:
+            sd = model.state_dict()  # detached views that share storage with the live weights
+            names = [k for k in self.shadow if k in sd]
+            self._cache = (key, [self.shadow[k] for k in names], [sd[k] for k in names])
+        _, dst, src = self._cache
+        if all(s.dtype == x.dtype and s.device == x.device for s, x in zip(src, dst)):
+            # two fused multi-tensor kernels instead of two small kernels per tensor
+            torch._foreach_mul_(dst, d)
+            torch._foreach_add_(dst, src, alpha=1 - d)
+        else:
+            for x, s in zip(dst, src):
+                x.mul_(d).add_(s.detach().float(), alpha=1 - d)
 
     def state_dict(self, model: torch.nn.Module) -> dict:
         sd = model.state_dict()
@@ -97,15 +109,18 @@ def lr_at(step: int, args, train_hours: float = 0.0) -> float:
 
 
 def compute_loss(model: CompassSTT, batch: dict, args, device, aug: Optional[AugmentConfig] = None) -> tuple:
-    mel_lengths = batch["mel_lengths"].to(device)
+    # Lengths stay on the CPU (masks, SpecAugment and CTC read them there) and every
+    # host-to-device copy is non_blocking (batches arrive in pinned memory): nothing in
+    # this function waits for the GPU, so the CPU can queue work ahead of it.
+    mel_lengths = batch["mel_lengths"].cpu()
     if "audio" in batch:  # features computed on the training device
         with torch.autocast(device.type, enabled=False):
             mel = batch_features(batch["audio"].to(device, non_blocking=True), mel_lengths, model.dims.n_mels,
                                  aug, batch.get("spec_augment"))
     else:
         mel = batch["mel"].to(device, non_blocking=True)
-    tokens = batch["tokens"].to(device)
-    targets = batch["targets"].to(device)
+    tokens = batch["tokens"].to(device, non_blocking=True)
+    targets = batch["targets"].to(device, non_blocking=True)
     xa, mask, ctc_logits = model.embed_audio(mel, mel_lengths, return_ctc=True)
     logits = model.decoder(tokens, xa, mask)
     ce = F.cross_entropy(logits.view(-1, logits.shape[-1]), targets.view(-1), ignore_index=IGNORE_INDEX,
@@ -115,7 +130,7 @@ def compute_loss(model: CompassSTT, batch: dict, args, device, aug: Optional[Aug
     if ctc_logits is not None and args.ctc_weight > 0:
         enc_len = model.encoder.output_lengths(mel_lengths)
         lp = F.log_softmax(ctc_logits.float(), dim=-1).transpose(0, 1)  # (T, B, V)
-        ctc = F.ctc_loss(lp, batch["ctc_targets"].to(device), enc_len, batch["ctc_lengths"].to(device),
+        ctc = F.ctc_loss(lp, batch["ctc_targets"].to(device, non_blocking=True), enc_len, batch["ctc_lengths"].cpu(),
                          blank=ctc_logits.shape[-1] - 1, reduction="sum", zero_infinity=True)
         ctc = ctc / max(1, int(batch["ctc_lengths"].sum()))
         loss = (1 - args.ctc_weight) * ce + args.ctc_weight * ctc
@@ -353,10 +368,12 @@ def main(argv=None):
                 if n_oom > 50:
                     raise
                 continue
-            agg["loss"] += float(loss.detach())
-            agg["ce"] += float(ce)
-            agg["ctc"] += float(ctc)
-            agg["acc"] += float(acc)
+            # accumulate on the device; reading the values back only at log time avoids a
+            # GPU synchronisation on every step
+            agg["loss"] += loss.detach().float()
+            agg["ce"] += ce.float()
+            agg["ctc"] += ctc.float()
+            agg["acc"] += acc.float()
             agg["n"] += 1
             agg["audio_s"] += float(batch["mel_lengths"].sum()) / 100.0
             if (i + 1) % args.accum != 0:
@@ -374,8 +391,9 @@ def main(argv=None):
                 dt = time.time() - t_last
                 t_last = time.time()
                 n = max(1, agg["n"])
-                rec = {"step": step, "epoch": epoch, "lr": lr, "loss": agg["loss"] / n, "ce": agg["ce"] / n,
-                       "ctc": agg["ctc"] / n, "acc": agg["acc"] / n, "gnorm": float(gnorm),
+                rec = {"step": step, "epoch": epoch, "lr": lr, "loss": float(agg["loss"]) / n,
+                       "ce": float(agg["ce"]) / n, "ctc": float(agg["ctc"]) / n, "acc": float(agg["acc"]) / n,
+                       "gnorm": float(gnorm),
                        "audio_x_realtime": agg["audio_s"] / max(dt, 1e-6),
                        "elapsed_h": (time.time() - t_start) / 3600, "rss_gb": _rss_gb()}
                 print(json.dumps({k: (round(v, 5) if isinstance(v, float) else v) for k, v in rec.items()}),
