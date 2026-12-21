@@ -79,10 +79,20 @@ def _rss_gb() -> float:
     return 0.0
 
 
-def lr_at(step: int, args) -> float:
+def lr_at(step: int, args, train_hours: float = 0.0) -> float:
+    """Linear warm-up, then cosine decay to ``min_lr``.
+
+    Decay progress is the larger of step progress (``step / max_steps``) and, when
+    ``--schedule-hours`` is set, time progress (training hours so far, across resumed
+    sessions, / ``schedule_hours``). The time-based schedule makes a run end fully
+    annealed even when the achievable number of steps is not known in advance.
+    """
     if step < args.warmup:
         return args.lr * (step + 1) / args.warmup
-    progress = min(1.0, (step - args.warmup) / max(1, args.max_steps - args.warmup))
+    progress = (step - args.warmup) / max(1, args.max_steps - args.warmup)
+    if args.schedule_hours > 0:
+        progress = max(progress, train_hours / args.schedule_hours)
+    progress = min(1.0, progress)
     return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1 + math.cos(math.pi * progress))
 
 
@@ -159,7 +169,11 @@ def main(argv=None):
     p.add_argument("--resume", action="store_true", help="resume from OUT/last.pt if present")
     # optimisation
     p.add_argument("--max-steps", type=int, default=50000)
-    p.add_argument("--time-budget", type=float, default=0, help="stop after this many hours (0 = no limit)")
+    p.add_argument("--time-budget", type=float, default=0,
+                   help="stop this session after this many hours (0 = no limit)")
+    p.add_argument("--schedule-hours", type=float, default=0,
+                   help="total training hours (summed over resumed sessions) over which the LR decays; "
+                        "training stops when they are used up (0 = step-based schedule only)")
     p.add_argument("--batch-seconds", type=float, default=300.0, help="audio seconds per batch")
     p.add_argument("--max-batch", type=int, default=128)
     p.add_argument("--max-item-seconds", type=float, default=29.5,
@@ -253,7 +267,9 @@ def main(argv=None):
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
     ema = EMA(model, args.ema) if args.ema > 0 else None
     step, epoch, best_wer = 0, 0, float("inf")
+    prev_train_hours = 0.0
     if resume_ckpt is not None:
+        prev_train_hours = float(resume_ckpt.get("train_hours", 0.0))
         opt.load_state_dict(resume_ckpt["optimizer"])
         step, epoch = resume_ckpt["step"], resume_ckpt["epoch"]
         best_wer = resume_ckpt.get("best_wer", best_wer)
@@ -278,7 +294,8 @@ def main(argv=None):
     agg = {"loss": 0.0, "ce": 0.0, "ctc": 0.0, "acc": 0.0, "n": 0, "audio_s": 0.0}
 
     def save(path, extra=None):
-        payload = {"optimizer": opt.state_dict(), "step": step, "epoch": epoch, "best_wer": best_wer}
+        payload = {"optimizer": opt.state_dict(), "step": step, "epoch": epoch, "best_wer": best_wer,
+                   "train_hours": prev_train_hours + (time.time() - t_start) / 3600}
         if ema is not None:
             payload["ema_state_dict"] = ema.state_dict(model)
         payload.update(extra or {})
@@ -293,6 +310,7 @@ def main(argv=None):
         save_checkpoint(m, path, {"step": step})
 
     done = False
+    n_oom = 0
     model.train()
     while not done:
         train_ds.set_epoch(epoch)
@@ -300,12 +318,27 @@ def main(argv=None):
                                        seed=args.seed + epoch)
         loader = DataLoader(train_ds, batch_sampler=sampler, **loader_kw)
         for i, batch in enumerate(loader):
-            lr = lr_at(step, args)
+            train_hours = prev_train_hours + (time.time() - t_start) / 3600
+            lr = lr_at(step, args, train_hours)
             for g in opt.param_groups:
                 g["lr"] = lr
-            with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                loss, ce, ctc, acc = compute_loss(fwd_model, batch, args, device, aug)
-            scaler.scale(loss / args.accum).backward()
+            try:
+                with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                    loss, ce, ctc, acc = compute_loss(fwd_model, batch, args, device, aug)
+                scaler.scale(loss / args.accum).backward()
+            except torch.OutOfMemoryError:
+                # an unusually heavy batch: drop it instead of killing the run
+                opt.zero_grad(set_to_none=True)
+                loss = ce = ctc = acc = None
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                n_oom += 1
+                print(f"OOM on a batch of {len(batch['tokens'])} items "
+                      f"({float(batch['mel_lengths'].sum()) / 100:.0f}s audio), skipped ({n_oom} so far). "
+                      f"Lower --batch-seconds if this repeats.", flush=True)
+                if n_oom > 50:
+                    raise
+                continue
             agg["loss"] += float(loss.detach())
             agg["ce"] += float(ce)
             agg["ctc"] += float(ctc)
@@ -341,7 +374,9 @@ def main(argv=None):
             if step % args.save_every == 0:
                 save(last_path)
 
-            out_of_time = args.time_budget and (time.time() - t_start) / 3600 >= args.time_budget
+            out_of_time = bool(args.time_budget and (time.time() - t_start) / 3600 >= args.time_budget)
+            if args.schedule_hours and prev_train_hours + (time.time() - t_start) / 3600 >= args.schedule_hours:
+                out_of_time = True
             if (dev_records and step % args.eval_every == 0) or step >= args.max_steps or out_of_time:
                 if dev_records:
                     eval_model = model
