@@ -28,6 +28,16 @@ It is built to be **lighter** than Whisper at the same quality class:
 | `base` | 67 M | small.en | 244 M |
 | `small` | 185 M | medium.en | 769 M |
 
+Speed: one CPU thread, 8 s clip, 40 output tokens (`python scripts/benchmark.py --threads 1`). Weights are
+random, so this measures compute only. Whisper-shaped models are encoded at 30 s, as Whisper always pads to 30 s.
+
+| model | params | time | real-time factor |
+|---|---|---|---|
+| Compass `nano` | 9.4 M | 0.11 s | 0.014 |
+| Compass `tiny` | 27 M | 0.28 s | 0.035 |
+| Whisper tiny.en shape | 37 M | 0.84 s | 0.104 |
+| Whisper base.en shape | 72 M | 2.02 s | 0.253 |
+
 ## Honest status of the weights
 
 Architecture, code and recipes are complete and tested. **Matching or beating Whisper's English WER depends
