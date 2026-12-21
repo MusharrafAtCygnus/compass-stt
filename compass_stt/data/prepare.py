@@ -189,7 +189,7 @@ def main(argv=None):
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             n += 1
             hours += rec["duration"] / 3600
-            if n % 5000 == 0:
+            if n % (1000 if args.kind == "librispeech-hf" else 5000) == 0:
                 print(f"{n} utterances, {hours:.1f} h", file=sys.stderr)
     print(f"wrote {n} utterances ({hours:.1f} h) to {args.out}")
 
