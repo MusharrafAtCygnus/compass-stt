@@ -274,7 +274,8 @@ def main(argv=None):
         step, epoch = resume_ckpt["step"], resume_ckpt["epoch"]
         best_wer = resume_ckpt.get("best_wer", best_wer)
         if ema is not None and "ema_state_dict" in resume_ckpt:
-            ema.shadow = {k: v.float() for k, v in resume_ckpt["ema_state_dict"].items() if v.is_floating_point()}
+            ema.shadow = {k: v.float().to(device) for k, v in resume_ckpt["ema_state_dict"].items()
+                          if v.is_floating_point()}
         print(f"resumed from step {step}", flush=True)
 
     aug = NO_AUGMENT if args.no_augment else AugmentConfig(concat_prob=args.concat_prob,
