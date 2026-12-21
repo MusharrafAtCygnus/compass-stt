@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "compass-stt"
+version = "0.1.0"
+description = "Compact Whisper-style speech-to-text: Conformer encoder, shallow decoder, joint CTC/attention"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.1",
+    "torchaudio>=2.1",
+    "numpy",
+    "soundfile",
+    "sentencepiece",
+]
+
+[project.optional-dependencies]
+data = ["datasets"]
+dev = ["pytest"]
+
+[project.scripts]
+compass-stt = "compass_stt.transcribe:cli"
+compass-stt-train = "compass_stt.train:main"
+compass-stt-eval = "compass_stt.evaluate:main"
+
+[tool.setuptools.packages.find]
+include = ["compass_stt*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

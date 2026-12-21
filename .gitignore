@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+/runs/
+/data/
+*.flac
+*.wav
+!tests/**/*.wav
+*.tmp
+/last.pt

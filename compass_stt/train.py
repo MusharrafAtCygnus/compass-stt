@@ -1,0 +1,358 @@
+"""Train a Compass STT model.
+
+Example (CPU smoke test)::
+
+    python -m compass_stt.train --train data/train.jsonl --dev data/dev.jsonl \
+        --preset nano --out runs/nano --max-steps 20000 --batch-seconds 240
+
+Joint objective: label-smoothed cross-entropy on the decoder plus a CTC loss on
+the encoder (``--ctc-weight``). CTC aligns the encoder monotonically with the
+transcript, which speeds up convergence and greatly reduces the attention
+decoder's hallucination/looping failure modes; it is also usable as a fast
+decoding path and for rescoring.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import random
+import sys
+import time
+from typing import List, Optional
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from . import save_checkpoint
+from .data.dataset import (IGNORE_INDEX, NO_AUGMENT, AugmentConfig, DurationBatchSampler, SpeechDataset,
+                           batch_features, collate, read_manifest)
+from .decoding import DecodingOptions, ctc_greedy_decode, decode
+from .metrics import wer
+from .model import PRESETS, CompassSTT, ModelDimensions
+from .normalizers import EnglishTextNormalizer
+from .tokenizer import Tokenizer, train_sentencepiece
+
+
+def build_tokenizer(args, train_records: List[dict]) -> Tokenizer:
+    if args.tokenizer and os.path.exists(args.tokenizer):
+        return Tokenizer.from_file(args.tokenizer, languages=tuple(args.languages))
+    texts = [r["text"] for r in train_records]
+    for path in args.tokenizer_text or []:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            texts += [l.strip() for l in f if l.strip()]
+    prefix = os.path.join(args.out, "tokenizer")
+    model_path = train_sentencepiece(texts, prefix, vocab_size=args.vocab_size)
+    return Tokenizer.from_file(model_path, languages=tuple(args.languages))
+
+
+class EMA:
+    def __init__(self, model: torch.nn.Module, decay: float):
+        self.decay = decay
+        self.shadow = {k: v.detach().clone().float() for k, v in model.state_dict().items() if v.is_floating_point()}
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module, step: int) -> None:
+        d = min(self.decay, (1 + step) / (10 + step))
+        for k, v in model.state_dict().items():
+            if k in self.shadow:
+                self.shadow[k].mul_(d).add_(v.detach().float(), alpha=1 - d)
+
+    def state_dict(self, model: torch.nn.Module) -> dict:
+        sd = model.state_dict()
+        return {k: (self.shadow[k].to(v.dtype) if k in self.shadow else v) for k, v in sd.items()}
+
+
+def lr_at(step: int, args) -> float:
+    if step < args.warmup:
+        return args.lr * (step + 1) / args.warmup
+    progress = min(1.0, (step - args.warmup) / max(1, args.max_steps - args.warmup))
+    return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1 + math.cos(math.pi * progress))
+
+
+def compute_loss(model: CompassSTT, batch: dict, args, device, aug: Optional[AugmentConfig] = None) -> tuple:
+    mel_lengths = batch["mel_lengths"].to(device)
+    if "audio" in batch:  # features computed on the training device
+        with torch.autocast(device.type, enabled=False):
+            mel = batch_features(batch["audio"].to(device, non_blocking=True), mel_lengths, model.dims.n_mels,
+                                 aug, batch.get("spec_augment"))
+    else:
+        mel = batch["mel"].to(device, non_blocking=True)
+    tokens = batch["tokens"].to(device)
+    targets = batch["targets"].to(device)
+    xa, mask, ctc_logits = model.embed_audio(mel, mel_lengths, return_ctc=True)
+    logits = model.decoder(tokens, xa, mask)
+    ce = F.cross_entropy(logits.view(-1, logits.shape[-1]), targets.view(-1), ignore_index=IGNORE_INDEX,
+                         label_smoothing=args.label_smoothing)
+    loss = ce
+    ctc = torch.zeros((), device=device)
+    if ctc_logits is not None and args.ctc_weight > 0:
+        enc_len = model.encoder.output_lengths(mel_lengths)
+        lp = F.log_softmax(ctc_logits.float(), dim=-1).transpose(0, 1)  # (T, B, V)
+        ctc = F.ctc_loss(lp, batch["ctc_targets"].to(device), enc_len, batch["ctc_lengths"].to(device),
+                         blank=ctc_logits.shape[-1] - 1, reduction="sum", zero_infinity=True)
+        ctc = ctc / max(1, int(batch["ctc_lengths"].sum()))
+        loss = (1 - args.ctc_weight) * ce + args.ctc_weight * ctc
+    with torch.no_grad():
+        valid = targets != IGNORE_INDEX
+        acc = ((logits.argmax(-1) == targets) & valid).sum().float() / valid.sum().clamp(min=1)
+    return loss, ce.detach(), ctc.detach(), acc
+
+
+@torch.no_grad()
+def evaluate(model: CompassSTT, records: List[dict], tokenizer: Tokenizer, device, max_utts: int = 300,
+             batch_size: int = 32, beam_size: int = 1, log_examples: int = 3) -> dict:
+    model.eval()
+    recs = records[:max_utts]
+    ds = SpeechDataset(recs, tokenizer, NO_AUGMENT, n_mels=model.dims.n_mels)
+    refs, hyps, ctc_hyps = [], [], []
+    order = sorted(range(len(recs)), key=lambda i: float(recs[i].get("duration", 0)))
+    for s in range(0, len(order), batch_size):
+        idx = order[s : s + batch_size]
+        batch = collate([ds[i] for i in idx])
+        mel, lengths = batch["mel"].to(device), batch["mel_lengths"].to(device)
+        res = decode(model, mel, DecodingOptions(without_timestamps=True, beam_size=beam_size), mel_lengths=lengths)
+        hyps += [r.text for r in res]
+        refs += [recs[i]["text"] for i in idx]
+        if model.ctc_head is not None:
+            _, mask, ctc_logits = model.embed_audio(mel, lengths, return_ctc=True)
+            enc_len = mask.sum(-1) if mask is not None else None
+            ctc_hyps += ctc_greedy_decode(ctc_logits, enc_len, tokenizer)
+    norm = EnglishTextNormalizer()
+    out = {"wer": wer(refs, hyps, norm)["wer"], "cer": wer(refs, hyps, norm)["cer"], "n": len(refs)}
+    if ctc_hyps:
+        out["ctc_wer"] = wer(refs, ctc_hyps, norm)["wer"]
+    out["examples"] = [{"ref": r, "hyp": h} for r, h in list(zip(refs, hyps))[:log_examples]]
+    model.train()
+    return out
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Train a Compass STT model")
+    p.add_argument("--train", nargs="+", required=True, help="training manifest(s) (.jsonl)")
+    p.add_argument("--dev", nargs="*", default=[], help="dev manifest(s) for WER evaluation")
+    p.add_argument("--out", required=True)
+    p.add_argument("--preset", default="nano", choices=sorted(PRESETS))
+    p.add_argument("--dims", default=None, help="JSON overrides for ModelDimensions")
+    p.add_argument("--tokenizer", default=None, help="existing SentencePiece .model (else trained)")
+    p.add_argument("--tokenizer-text", nargs="*", default=None, help="extra text files for tokenizer training")
+    p.add_argument("--vocab-size", type=int, default=1024)
+    p.add_argument("--languages", nargs="+", default=["en"])
+    p.add_argument("--n-mels", type=int, default=80)
+    p.add_argument("--init", default=None, help="initialise weights from a checkpoint (fine-tuning)")
+    p.add_argument("--resume", action="store_true", help="resume from OUT/last.pt if present")
+    # optimisation
+    p.add_argument("--max-steps", type=int, default=50000)
+    p.add_argument("--time-budget", type=float, default=0, help="stop after this many hours (0 = no limit)")
+    p.add_argument("--batch-seconds", type=float, default=300.0, help="audio seconds per batch")
+    p.add_argument("--max-batch", type=int, default=128)
+    p.add_argument("--accum", type=int, default=1)
+    p.add_argument("--lr", type=float, default=1.5e-3)
+    p.add_argument("--min-lr", type=float, default=2e-5)
+    p.add_argument("--warmup", type=int, default=1500)
+    p.add_argument("--weight-decay", type=float, default=0.05)
+    p.add_argument("--clip", type=float, default=1.0)
+    p.add_argument("--dropout", type=float, default=0.1)
+    p.add_argument("--label-smoothing", type=float, default=0.1)
+    p.add_argument("--ctc-weight", type=float, default=0.3)
+    p.add_argument("--ema", type=float, default=0.9995, help="EMA decay (0 = off)")
+    p.add_argument("--no-augment", action="store_true")
+    p.add_argument("--concat-prob", type=float, default=0.35)
+    p.add_argument("--timestamp-prob", type=float, default=0.5)
+    p.add_argument("--amp", default="auto", choices=["auto", "off", "bf16", "fp16"])
+    p.add_argument("--compile", action="store_true")
+    p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--device-features", default="auto", choices=["auto", "on", "off"],
+                   help="compute log-Mel/SpecAugment on the training device (default: on when using CUDA)")
+    p.add_argument("--threads", type=int, default=0)
+    p.add_argument("--seed", type=int, default=0)
+    # bookkeeping
+    p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--eval-every", type=int, default=2000)
+    p.add_argument("--eval-utts", type=int, default=300)
+    p.add_argument("--save-every", type=int, default=1000)
+    args = p.parse_args(argv)
+
+    os.makedirs(args.out, exist_ok=True)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if args.threads:
+        torch.set_num_threads(args.threads)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp_dtype = None
+    if device.type == "cuda" and args.amp != "off":
+        native_bf16 = torch.cuda.get_device_capability()[0] >= 8  # Ampere+; T4/V100 only emulate bf16
+        amp_dtype = torch.bfloat16 if (args.amp == "bf16" or (args.amp == "auto" and native_bf16)) else torch.float16
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    train_records = read_manifest(args.train)
+    dev_records = read_manifest(args.dev) if args.dev else []
+    random.Random(0).shuffle(dev_records)
+    print(f"train utterances: {len(train_records)}  "
+          f"({sum(float(r.get('duration', 0)) for r in train_records) / 3600:.1f} h)  dev: {len(dev_records)}",
+          flush=True)
+
+    last_path = os.path.join(args.out, "last.pt")
+    resume_ckpt = torch.load(last_path, map_location="cpu", weights_only=False) if (
+        args.resume and os.path.exists(last_path)) else None
+    init_ckpt = torch.load(args.init, map_location="cpu", weights_only=False) if args.init else None
+
+    if resume_ckpt is not None:
+        tokenizer = Tokenizer.from_state_dict(resume_ckpt["tokenizer"])
+        dims = ModelDimensions(**resume_ckpt["dims"])
+    elif init_ckpt is not None:
+        tokenizer = Tokenizer.from_state_dict(init_ckpt["tokenizer"])
+        dims = ModelDimensions(**init_ckpt["dims"])
+        dims.dropout = args.dropout
+    else:
+        tokenizer = build_tokenizer(args, train_records)
+        cfg = dict(PRESETS[args.preset])
+        if args.dims:
+            cfg.update(json.loads(args.dims))
+        dims = ModelDimensions(n_mels=args.n_mels, n_vocab=tokenizer.n_vocab, n_ctc_vocab=tokenizer.n_text_tokens + 1,
+                               dropout=args.dropout, **cfg)
+    tokenizer.save(os.path.join(args.out, "tokenizer.model"))
+
+    model = CompassSTT(dims)
+    model.tokenizer = tokenizer
+    if resume_ckpt is not None:
+        model.load_state_dict(resume_ckpt["model_state_dict"])
+    elif init_ckpt is not None:
+        model.load_state_dict({k: v.float() for k, v in init_ckpt["model_state_dict"].items()})
+    model.to(device)
+    print(f"model: {model.num_parameters() / 1e6:.2f}M parameters  dims={dims.to_dict()}", flush=True)
+    with open(os.path.join(args.out, "config.json"), "w") as f:
+        json.dump({"args": vars(args), "dims": dims.to_dict()}, f, indent=2)
+
+    decay, no_decay = [], []
+    for n, prm in model.named_parameters():
+        (no_decay if prm.ndim < 2 or "embedding" in n or n.endswith(".bias") else decay).append(prm)
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": args.weight_decay},
+                             {"params": no_decay, "weight_decay": 0.0}], lr=args.lr, betas=(0.9, 0.98), eps=1e-8)
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
+    ema = EMA(model, args.ema) if args.ema > 0 else None
+    step, epoch, best_wer = 0, 0, float("inf")
+    if resume_ckpt is not None:
+        opt.load_state_dict(resume_ckpt["optimizer"])
+        step, epoch = resume_ckpt["step"], resume_ckpt["epoch"]
+        best_wer = resume_ckpt.get("best_wer", best_wer)
+        if ema is not None and "ema_state_dict" in resume_ckpt:
+            ema.shadow = {k: v.float() for k, v in resume_ckpt["ema_state_dict"].items() if v.is_floating_point()}
+        print(f"resumed from step {step}", flush=True)
+
+    aug = NO_AUGMENT if args.no_augment else AugmentConfig(concat_prob=args.concat_prob,
+                                                            timestamp_prob=args.timestamp_prob)
+    device_features = args.device_features == "on" or (args.device_features == "auto" and device.type == "cuda")
+    train_ds = SpeechDataset(train_records, tokenizer, aug, n_mels=dims.n_mels, max_text_len=dims.n_text_ctx - 8,
+                             seed=args.seed, return_audio=device_features)
+    loader_kw = dict(collate_fn=collate, num_workers=args.workers,
+                     pin_memory=device.type == "cuda")
+    if args.workers > 0:
+        loader_kw.update(persistent_workers=False, prefetch_factor=4)
+
+    fwd_model = torch.compile(model) if args.compile else model
+    log_path = os.path.join(args.out, "log.jsonl")
+    t_start = time.time()
+    t_last = time.time()
+    agg = {"loss": 0.0, "ce": 0.0, "ctc": 0.0, "acc": 0.0, "n": 0, "audio_s": 0.0}
+
+    def save(path, extra=None):
+        payload = {"optimizer": opt.state_dict(), "step": step, "epoch": epoch, "best_wer": best_wer}
+        if ema is not None:
+            payload["ema_state_dict"] = ema.state_dict(model)
+        payload.update(extra or {})
+        save_checkpoint(model, path, payload)
+
+    def export_best(path):
+        # a small inference-only checkpoint with the EMA weights
+        m = copy.deepcopy(model)
+        if ema is not None:
+            m.load_state_dict(ema.state_dict(model))
+        m.dims.dropout = 0.0
+        save_checkpoint(m, path, {"step": step})
+
+    done = False
+    model.train()
+    while not done:
+        train_ds.set_epoch(epoch)
+        sampler = DurationBatchSampler(train_ds.durations(), args.batch_seconds, args.max_batch,
+                                       seed=args.seed + epoch)
+        loader = DataLoader(train_ds, batch_sampler=sampler, **loader_kw)
+        for i, batch in enumerate(loader):
+            lr = lr_at(step, args)
+            for g in opt.param_groups:
+                g["lr"] = lr
+            with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                loss, ce, ctc, acc = compute_loss(fwd_model, batch, args, device, aug)
+            scaler.scale(loss / args.accum).backward()
+            agg["loss"] += float(loss.detach())
+            agg["ce"] += float(ce)
+            agg["ctc"] += float(ctc)
+            agg["acc"] += float(acc)
+            agg["n"] += 1
+            agg["audio_s"] += float(batch["mel_lengths"].sum()) / 100.0
+            if (i + 1) % args.accum != 0:
+                continue
+            scaler.unscale_(opt)
+            gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+            scaler.step(opt)
+            scaler.update()
+            opt.zero_grad(set_to_none=True)
+            if ema is not None:
+                ema.update(model, step)
+            step += 1
+
+            if step % args.log_every == 0:
+                dt = time.time() - t_last
+                t_last = time.time()
+                n = max(1, agg["n"])
+                rec = {"step": step, "epoch": epoch, "lr": lr, "loss": agg["loss"] / n, "ce": agg["ce"] / n,
+                       "ctc": agg["ctc"] / n, "acc": agg["acc"] / n, "gnorm": float(gnorm),
+                       "audio_x_realtime": agg["audio_s"] / max(dt, 1e-6),
+                       "elapsed_h": (time.time() - t_start) / 3600}
+                print(json.dumps({k: (round(v, 5) if isinstance(v, float) else v) for k, v in rec.items()}),
+                      flush=True)
+                with open(log_path, "a") as f:
+                    f.write(json.dumps(rec) + "\n")
+                agg = {k: 0.0 for k in agg}
+                agg["n"] = 0
+
+            if step % args.save_every == 0:
+                save(last_path)
+
+            out_of_time = args.time_budget and (time.time() - t_start) / 3600 >= args.time_budget
+            if (dev_records and step % args.eval_every == 0) or step >= args.max_steps or out_of_time:
+                if dev_records:
+                    eval_model = model
+                    if ema is not None:
+                        eval_model = copy.deepcopy(model)
+                        eval_model.load_state_dict(ema.state_dict(model))
+                        eval_model.tokenizer = tokenizer
+                    res = evaluate(eval_model, dev_records, tokenizer, device, args.eval_utts)
+                    res["step"] = step
+                    print("EVAL " + json.dumps(res), flush=True)
+                    with open(log_path, "a") as f:
+                        f.write(json.dumps({"eval": res}) + "\n")
+                    if res["wer"] < best_wer:
+                        best_wer = res["wer"]
+                        export_best(os.path.join(args.out, "best.pt"))
+                        print(f"new best dev WER {best_wer:.4f} -> {os.path.join(args.out, 'best.pt')}", flush=True)
+                save(last_path)
+            if step >= args.max_steps or out_of_time:
+                done = True
+                break
+        epoch += 1
+    export_best(os.path.join(args.out, "final.pt"))
+    print(f"done: step {step}, best dev WER {best_wer:.4f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
