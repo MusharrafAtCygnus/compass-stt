@@ -142,6 +142,8 @@ Operational behaviour:
 - **Auth:** bearer tokens from `COMPASS_API_KEYS`, comma-separated and compared in constant time. Probes and metrics stay open.
 - **Limits:** upload size (`COMPASS_MAX_UPLOAD_MB`) and audio length (`COMPASS_MAX_AUDIO_SECONDS`) are rejected with 413. A bounded wait queue (`COMPASS_MAX_QUEUE`) answers 503 when full, so clients can back off. Requests time out with 504 (`COMPASS_REQUEST_TIMEOUT`).
 - **Concurrency:** inference runs in a worker thread, so probes and metrics stay responsive during long files. Scale by adding replicas or `--workers N` (one model copy each), not by raising concurrency on one GPU.
+- **Safe model loading:** checkpoints are read with `torch.load(weights_only=True)`, so a tampered `.pt` cannot run code when loaded.
+- **CPU cost:** `COMPASS_QUANTIZE=int8` (or `compass-stt-eval --quantize int8`) converts the linear layers to dynamic int8 for CPU serving. Measure speed and WER on your own audio first.
 - **Observability:** each response carries `x-request-id`, taken from the client if it sends one. Each request logs one JSON line with status, audio seconds, inference seconds and real-time factor. Errors use the OpenAI error shape `{"error": {"message", "type", "request_id"}}`.
 
 Docker (CUDA 12.4 by default; the model is mounted at run time):

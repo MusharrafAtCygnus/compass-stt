@@ -13,6 +13,7 @@ Configuration (environment variables; CLI flags of ``compass-stt-serve`` overrid
 =============================  ==========  ===================================================
 ``COMPASS_MODEL``              (required)  checkpoint path (``best.pt``)
 ``COMPASS_DEVICE``             auto        ``cuda``, ``cpu`` or ``cuda:N``
+``COMPASS_QUANTIZE``           (unset)     ``int8``: dynamic int8 linear layers (CPU only)
 ``COMPASS_API_KEYS``           (unset)     comma-separated bearer tokens; unset = no auth
 ``COMPASS_MAX_UPLOAD_MB``      100         reject larger uploads (413)
 ``COMPASS_MAX_AUDIO_SECONDS``  7200        reject longer audio (413)
@@ -64,6 +65,7 @@ def _env_float(name: str, default: float) -> float:
 class ServerConfig:
     model_path: str = ""
     device: Optional[str] = None
+    quantize: Optional[str] = None
     api_keys: List[str] = field(default_factory=list)
     max_upload_mb: float = 100.0
     max_audio_seconds: float = 7200.0
@@ -78,6 +80,7 @@ class ServerConfig:
         return cls(
             model_path=os.environ.get("COMPASS_MODEL", ""),
             device=os.environ.get("COMPASS_DEVICE") or None,
+            quantize=os.environ.get("COMPASS_QUANTIZE") or None,
             api_keys=keys,
             max_upload_mb=_env_float("COMPASS_MAX_UPLOAD_MB", 100.0),
             max_audio_seconds=_env_float("COMPASS_MAX_AUDIO_SECONDS", 7200.0),
@@ -357,8 +360,9 @@ def _load_model(cfg: ServerConfig):
     from . import load_model
 
     t = time.time()
-    model = load_model(cfg.model_path, cfg.device)
-    log.info(json.dumps({"event": "model_loaded", "path": cfg.model_path, "device": str(model.device),
+    device = cfg.device or ("cpu" if cfg.quantize else None)
+    model = load_model(cfg.model_path, device, quantize=cfg.quantize)
+    log.info(json.dumps({"event": "model_loaded", "path": cfg.model_path, "device": str(model.device), "quantize": cfg.quantize,
                          "params_m": round(model.num_parameters() / 1e6, 2), "seconds": round(time.time() - t, 2)}))
     return model
 

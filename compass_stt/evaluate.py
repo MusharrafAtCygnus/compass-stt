@@ -66,10 +66,11 @@ def main(argv=None):
     p.add_argument("--device", default=None)
     p.add_argument("--threads", type=int, default=0)
     p.add_argument("--dump", default=None, help="write per-utterance ref/hyp JSONL here")
+    p.add_argument("--quantize", choices=["int8"], default=None, help="dynamic int8 linear layers (CPU)")
     args = p.parse_args(argv)
     if args.threads:
         torch.set_num_threads(args.threads)
-    model = load_model(args.model, args.device)
+    model = load_model(args.model, args.device or ("cpu" if args.quantize else None), quantize=args.quantize)
     for man in args.manifest:
         recs = read_manifest([man])
         m, refs, hyps = evaluate_manifest(model, recs, args.beam_size, args.batch_size, args.ctc_weight, args.mode,
