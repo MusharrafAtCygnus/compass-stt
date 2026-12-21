@@ -1,6 +1,7 @@
 """Build JSONL manifests from common English speech corpora.
 
     python -m compass_stt.data.prepare librispeech --root /data/LibriSpeech --split train-clean-100 --out train.jsonl
+    python -m compass_stt.data.prepare librispeech-hf --split train-clean-100 --out-dir /data/ls --out train.jsonl
     python -m compass_stt.data.prepare commonvoice --root /data/cv-corpus/en --split train --out cv_train.jsonl
     python -m compass_stt.data.prepare folder --root /data/my_audio --out mine.jsonl   # x.wav + x.txt pairs
     python -m compass_stt.data.prepare hf --dataset openslr/librispeech_asr --config clean --split train.100 \
@@ -111,9 +112,55 @@ def huggingface(dataset: str, config: Optional[str], split: str, out_dir: str, t
                "language": "en"}
 
 
+LIBRISPEECH_HF = {  # OpenSLR split name -> (config, split) in the Hugging Face "openslr/librispeech_asr" mirror
+    "train-clean-100": ("clean", "train.100"), "train-clean-360": ("clean", "train.360"),
+    "train-other-500": ("other", "train.500"), "dev-clean": ("clean", "validation"),
+    "dev-other": ("other", "validation"), "test-clean": ("clean", "test"), "test-other": ("other", "test"),
+}
+
+
+def librispeech_hf(split: str, out_dir: str, repo: str = "openslr/librispeech_asr") -> Iterator[dict]:
+    """Fetch a LibriSpeech split from the Hugging Face mirror (fast from cloud machines).
+
+    The audio is stored there as the original FLAC bytes, which are written to disk
+    unchanged (no decode/re-encode), so this is bound by download speed only.
+    """
+    import io
+
+    import soundfile as sf
+    from datasets import Audio, load_dataset
+
+    config, hf_split = LIBRISPEECH_HF[split]
+    ds = load_dataset(repo, config, split=hf_split, streaming=True)
+    ds = ds.cast_column("audio", Audio(decode=False))
+    root = os.path.join(out_dir, split)
+    for i, ex in enumerate(ds):
+        audio = ex["audio"]
+        data = audio.get("bytes")
+        if data is None and audio.get("path") and os.path.exists(audio["path"]):
+            with open(audio["path"], "rb") as f:
+                data = f.read()
+        if not data:
+            continue
+        uid = str(ex.get("id") or i)
+        spk = str(ex.get("speaker_id", uid.split("-")[0]))
+        sub = os.path.join(root, spk)
+        os.makedirs(sub, exist_ok=True)
+        path = os.path.join(sub, uid + ".flac")
+        if not os.path.exists(path):
+            with open(path, "wb") as f:
+                f.write(data)
+        try:
+            dur = float(sf.info(path).duration)
+        except Exception:
+            dur = float(sf.info(io.BytesIO(data)).duration)
+        yield {"audio": os.path.abspath(path), "text": sentence_case(ex["text"]), "duration": round(dur, 3),
+               "language": "en", "speaker": spk}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Create a JSONL training manifest")
-    p.add_argument("kind", choices=["librispeech", "commonvoice", "folder", "hf"])
+    p.add_argument("kind", choices=["librispeech", "librispeech-hf", "commonvoice", "folder", "hf"])
     p.add_argument("--root")
     p.add_argument("--split", default="train")
     p.add_argument("--dataset")
@@ -126,6 +173,8 @@ def main(argv=None):
 
     if args.kind == "librispeech":
         it = librispeech(args.root, args.split)
+    elif args.kind == "librispeech-hf":
+        it = librispeech_hf(args.split, args.out_dir or "librispeech")
     elif args.kind == "commonvoice":
         it = commonvoice(args.root, args.split)
     elif args.kind == "folder":
