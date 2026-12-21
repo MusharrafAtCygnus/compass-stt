@@ -1,0 +1,17 @@
+.git
+.venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+*.egg-info
+build
+dist
+runs
+data
+notebooks
+tests
+scripts
+*.pt
+*.flac
+*.wav
+*.jsonl

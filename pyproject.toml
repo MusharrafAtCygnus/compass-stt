@@ -19,12 +19,14 @@ dependencies = [
 
 [project.optional-dependencies]
 data = ["datasets"]
-dev = ["pytest"]
+server = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "python-multipart>=0.0.9"]
+dev = ["pytest", "httpx", "fastapi>=0.110", "python-multipart>=0.0.9"]
 
 [project.scripts]
 compass-stt = "compass_stt.transcribe:cli"
 compass-stt-train = "compass_stt.train:main"
 compass-stt-eval = "compass_stt.evaluate:main"
+compass-stt-serve = "compass_stt.server:main"
 
 [tool.setuptools.packages.find]
 include = ["compass_stt*"]

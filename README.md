@@ -108,9 +108,54 @@ white/pink/brown/modulated noise, synthetic reverb, telephone band, and SpecAugm
 stitched into one clip with pauses so the model learns segment timestamps. Noise-only clips teach
 `<|nospeech|>`, and random previous-text prompts teach `<|startofprev|>` conditioning.
 
+Augmentation starts at `--augment-from-step` (default 3000). The first steps train on clean audio. With
+augmentation on from step 0, the `tiny` preset on train-clean-100 never left the CTC "blank plateau": after 4,000
+steps the CTC loss was ~5.6 and dev CTC WER 98%. With clean warm-up steps, it left the plateau after ~600 steps.
+Pass `--augment-from-step 0` for the old behaviour.
+
 No speech data at hand? `python -m compass_stt.data.synth --text books.txt --out data/synth` builds a
 synthetic corpus with eSpeak NG (+ MBROLA) across 8 accents and ~50 voices. Use it only for bootstrapping and testing.
 
+## Serve (production)
+
+An HTTP server with an OpenAI-compatible transcription endpoint (`/v1/audio/transcriptions`), so existing
+OpenAI-SDK clients work by changing the base URL.
+
+```bash
+pip install -e ".[server]"
+COMPASS_MODEL=runs/tiny/best.pt COMPASS_API_KEYS=change-me compass-stt-serve --host 0.0.0.0 --port 8000
+
+curl -H "Authorization: Bearer change-me" -F file=@meeting.mp3 http://localhost:8000/v1/audio/transcriptions
+curl -H "Authorization: Bearer change-me" -F file=@meeting.mp3 -F response_format=srt \
+     http://localhost:8000/v1/audio/transcriptions
+```
+
+| endpoint | purpose |
+|---|---|
+| `POST /v1/audio/transcriptions` | multipart `file` (any format ffmpeg reads); `response_format` = `json` / `text` / `srt` / `vtt` / `verbose_json`; optional `prompt`, `temperature`, `beam_size`, `timestamps` |
+| `GET /healthz` | liveness (process up) |
+| `GET /readyz` | readiness: 200 once the model is loaded, 503 before or if loading failed |
+| `GET /metrics` | Prometheus: requests by status, latency histogram, audio seconds, inference seconds, queue depth, in-flight |
+| `GET /docs` | OpenAPI UI |
+
+Operational behaviour:
+- **Auth:** bearer tokens from `COMPASS_API_KEYS`, comma-separated and compared in constant time. Probes and metrics stay open.
+- **Limits:** upload size (`COMPASS_MAX_UPLOAD_MB`) and audio length (`COMPASS_MAX_AUDIO_SECONDS`) are rejected with 413. A bounded wait queue (`COMPASS_MAX_QUEUE`) answers 503 when full, so clients can back off. Requests time out with 504 (`COMPASS_REQUEST_TIMEOUT`).
+- **Concurrency:** inference runs in a worker thread, so probes and metrics stay responsive during long files. Scale by adding replicas or `--workers N` (one model copy each), not by raising concurrency on one GPU.
+- **Observability:** each response carries `x-request-id`, taken from the client if it sends one. Each request logs one JSON line with status, audio seconds, inference seconds and real-time factor. Errors use the OpenAI error shape `{"error": {"message", "type", "request_id"}}`.
+
+Docker (CUDA 12.4 by default; the model is mounted at run time):
+
+```bash
+docker build -t compass-stt .
+docker run --gpus all -p 8000:8000 -v $PWD/runs/tiny:/models:ro \
+    -e COMPASS_MODEL=/models/best.pt -e COMPASS_API_KEYS=change-me compass-stt
+# CPU image
+docker build -t compass-stt:cpu --build-arg BASE=python:3.12-slim \
+    --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu .
+```
+
+CI (`.github/workflows/ci.yml`) runs the test suite on Python 3.10 and 3.12. It also builds the CPU image and checks that the server starts.
 ## Layout
 
 ```
@@ -122,6 +167,7 @@ compass_stt/
   transcribe.py   long-form transcription + CLI + srt/vtt/json writers
   train.py        trainer
   evaluate.py     WER/CER/RTF evaluation
+  server.py       production HTTP server (OpenAI-compatible API, health, metrics, auth, limits)
   normalizers.py  English text normaliser for WER
   data/           dataset + augmentation, manifest builders, synthetic TTS corpus, text cleaning
 notebooks/train_colab.ipynb   one-click GPU training on LibriSpeech
