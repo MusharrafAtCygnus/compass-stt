@@ -189,6 +189,10 @@ def main(argv=None):
     p.add_argument("--ctc-weight", type=float, default=0.3)
     p.add_argument("--ema", type=float, default=0.9995, help="EMA decay (0 = off)")
     p.add_argument("--no-augment", action="store_true")
+    p.add_argument("--augment-from-step", type=int, default=3000,
+                   help="train on clean audio until this step, then switch augmentation on (at the next epoch "
+                        "boundary). Heavy augmentation from step 0 can leave the CTC head stuck emitting only "
+                        "blanks on real speech; 0 = augment from the start")
     p.add_argument("--concat-prob", type=float, default=0.35)
     p.add_argument("--timestamp-prob", type=float, default=0.5)
     p.add_argument("--amp", default="auto", choices=["auto", "off", "bf16", "fp16"])
@@ -278,8 +282,13 @@ def main(argv=None):
                           if v.is_floating_point()}
         print(f"resumed from step {step}", flush=True)
 
-    aug = NO_AUGMENT if args.no_augment else AugmentConfig(concat_prob=args.concat_prob,
-                                                            timestamp_prob=args.timestamp_prob)
+    full_aug = NO_AUGMENT if args.no_augment else AugmentConfig(concat_prob=args.concat_prob,
+                                                                 timestamp_prob=args.timestamp_prob)
+
+    def aug_for(at_step: int) -> AugmentConfig:
+        return full_aug if at_step >= args.augment_from_step else NO_AUGMENT
+
+    aug = aug_for(step)
     device_features = args.device_features == "on" or (args.device_features == "auto" and device.type == "cuda")
     train_ds = SpeechDataset(train_records, tokenizer, aug, n_mels=dims.n_mels, max_text_len=dims.n_text_ctx - 8,
                              seed=args.seed, return_audio=device_features, max_seconds=args.max_item_seconds)
@@ -314,6 +323,10 @@ def main(argv=None):
     n_oom = 0
     model.train()
     while not done:
+        if aug_for(step) is not train_ds.aug:
+            aug = train_ds.aug = aug_for(step)
+            print(f"step {step}: augmentation {'on' if aug is not NO_AUGMENT else 'off'}",
+                  flush=True)
         train_ds.set_epoch(epoch)
         sampler = DurationBatchSampler(train_ds.durations(), args.batch_seconds, args.max_batch,
                                        seed=args.seed + epoch)
