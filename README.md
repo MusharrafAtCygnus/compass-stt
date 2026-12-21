@@ -43,6 +43,19 @@ random, so this measures compute only. Whisper-shaped models are encoded at 30 s
 Architecture, code and recipes are complete and tested. **Matching or beating Whisper's English WER depends
 on training data and GPU time, not code.** Whisper was trained on 680,000 hours of audio.
 
+**First real result** ([full report](docs/RESULTS.md)): `tiny` (27 M) trained for 5 h on one RTX 3090 on
+LibriSpeech train-clean-100 only (100 h). Same utterances, normaliser and beam size (5) for every system:
+
+| WER (%) | test-clean | test-other | params | training audio |
+|---|---|---|---|---|
+| Compass `tiny` | 9.15 | 23.34 | 27 M | 100 h |
+| Whisper tiny.en | 5.08 | 12.21 | 39 M | ~438,000 h |
+| Whisper base.en | 3.95 | 9.36 | 74 M | ~438,000 h |
+
+Whisper makes 1.8–2.5× fewer errors; that is the data gap (about 4,000× more audio). Compass decodes ~5.7× faster
+on the same GPU (RTF 0.006 against 0.035 on test-clean). Closing the WER gap needs more varied data, not more steps:
+the dev curve was flat for the last third of the run.
+
 * `runs/` in this repo's sandbox: a `nano` model trained on **CPU only** (4 cores, no GPU) on ~60 h of
   *synthetic* eSpeak speech plus the Free Spoken Digit Dataset. It works on synthetic and clean
   read-style speech and proves the pipeline end to end. **It is not competitive with Whisper on natural human
