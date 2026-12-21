@@ -68,6 +68,17 @@ class EMA:
         return {k: (self.shadow[k].to(v.dtype) if k in self.shadow else v) for k, v in sd.items()}
 
 
+def _rss_gb() -> float:
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1e6
+    except OSError:
+        pass
+    return 0.0
+
+
 def lr_at(step: int, args) -> float:
     if step < args.warmup:
         return args.lr * (step + 1) / args.warmup
@@ -151,6 +162,8 @@ def main(argv=None):
     p.add_argument("--time-budget", type=float, default=0, help="stop after this many hours (0 = no limit)")
     p.add_argument("--batch-seconds", type=float, default=300.0, help="audio seconds per batch")
     p.add_argument("--max-batch", type=int, default=128)
+    p.add_argument("--max-item-seconds", type=float, default=29.5,
+                   help="cap on the length of (stitched) training clips; lower it to save memory")
     p.add_argument("--accum", type=int, default=1)
     p.add_argument("--lr", type=float, default=1.5e-3)
     p.add_argument("--min-lr", type=float, default=2e-5)
@@ -252,7 +265,7 @@ def main(argv=None):
                                                             timestamp_prob=args.timestamp_prob)
     device_features = args.device_features == "on" or (args.device_features == "auto" and device.type == "cuda")
     train_ds = SpeechDataset(train_records, tokenizer, aug, n_mels=dims.n_mels, max_text_len=dims.n_text_ctx - 8,
-                             seed=args.seed, return_audio=device_features)
+                             seed=args.seed, return_audio=device_features, max_seconds=args.max_item_seconds)
     loader_kw = dict(collate_fn=collate, num_workers=args.workers,
                      pin_memory=device.type == "cuda")
     if args.workers > 0:
@@ -317,7 +330,7 @@ def main(argv=None):
                 rec = {"step": step, "epoch": epoch, "lr": lr, "loss": agg["loss"] / n, "ce": agg["ce"] / n,
                        "ctc": agg["ctc"] / n, "acc": agg["acc"] / n, "gnorm": float(gnorm),
                        "audio_x_realtime": agg["audio_s"] / max(dt, 1e-6),
-                       "elapsed_h": (time.time() - t_start) / 3600}
+                       "elapsed_h": (time.time() - t_start) / 3600, "rss_gb": _rss_gb()}
                 print(json.dumps({k: (round(v, 5) if isinstance(v, float) else v) for k, v in rec.items()}),
                       flush=True)
                 with open(log_path, "a") as f:
