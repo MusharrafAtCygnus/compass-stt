@@ -21,6 +21,7 @@ import math
 import os
 import random
 import sys
+import threading
 import time
 from typing import List, Optional
 
@@ -29,7 +30,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from . import save_checkpoint
+from . import checkpoint_dict, write_checkpoint
 from .data.dataset import (IGNORE_INDEX, NO_AUGMENT, AugmentConfig, DurationBatchSampler, SpeechDataset,
                            batch_features, collate, read_manifest)
 from .decoding import DecodingOptions, ctc_greedy_decode, decode
@@ -166,6 +167,49 @@ def evaluate(model: CompassSTT, records: List[dict], tokenizer: Tokenizer, devic
     out["examples"] = [{"ref": r, "hyp": h} for r, h in list(zip(refs, hyps))[:log_examples]]
     model.train()
     return out
+
+
+def cpu_snapshot(obj):
+    """Deep copy of every tensor in a (nested) checkpoint payload onto the CPU."""
+    if torch.is_tensor(obj):
+        return obj.detach().to("cpu", copy=True)
+    if isinstance(obj, dict):
+        return {k: cpu_snapshot(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(cpu_snapshot(v) for v in obj)
+    return obj
+
+
+class AsyncCheckpointWriter:
+    """Writes checkpoints on a background thread so the training loop never waits for the disk.
+
+    The payload is copied to the CPU before ``submit`` returns, so training can keep
+    updating the weights while the file is written. One write is in flight at a time.
+    """
+
+    def __init__(self) -> None:
+        self._thread: Optional[threading.Thread] = None
+        self._error: Optional[BaseException] = None
+
+    def _run(self, ckpt: dict, path: str) -> None:
+        try:
+            write_checkpoint(ckpt, path)
+        except BaseException as e:  # surfaced on the next submit()/wait()
+            self._error = e
+
+    def submit(self, ckpt: dict, path: str) -> None:
+        self.wait()
+        snap = cpu_snapshot(ckpt)
+        self._thread = threading.Thread(target=self._run, args=(snap, path), daemon=False)
+        self._thread.start()
+
+    def wait(self) -> None:
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+        if self._error is not None:
+            err, self._error = self._error, None
+            raise RuntimeError(f"checkpoint write failed: {err}") from err
 
 
 def main(argv=None):
@@ -324,7 +368,7 @@ def main(argv=None):
         if ema is not None:
             payload["ema_state_dict"] = ema.state_dict(model)
         payload.update(extra or {})
-        save_checkpoint(model, path, payload)
+        writer.submit(checkpoint_dict(model, payload), path)
 
     def export_best(path):
         # a small inference-only checkpoint with the EMA weights
@@ -332,21 +376,37 @@ def main(argv=None):
         if ema is not None:
             m.load_state_dict(ema.state_dict(model))
         m.dims.dropout = 0.0
-        save_checkpoint(m, path, {"step": step})
+        writer.submit(checkpoint_dict(m, {"step": step}), path)
 
+    def epoch_loader(ep: int, at_step: int):
+        """An iterator over epoch ``ep``'s batches, with its own copy of the dataset.
+
+        Creating the iterator starts its worker processes, so the next epoch's loader
+        is made shortly before the current one runs out: the workers' start-up (slow
+        on Windows, where they are spawned) then overlaps with training.
+        """
+        ds = copy.copy(train_ds)
+        ds.aug = aug_for(at_step)
+        ds.set_epoch(ep)
+        sampler = DurationBatchSampler(ds.durations(), args.batch_seconds, args.max_batch,
+                                       seed=args.seed + ep)
+        return ds.aug, len(sampler), iter(DataLoader(ds, batch_sampler=sampler, **loader_kw))
+
+    writer = AsyncCheckpointWriter()
     done = False
     n_oom = 0
     model.train()
+    prefetch_batches = 300 if args.workers > 0 else 0
+    pending = None
     while not done:
-        if aug_for(step) is not train_ds.aug:
-            aug = train_ds.aug = aug_for(step)
-            print(f"step {step}: augmentation {'on' if aug is not NO_AUGMENT else 'off'}",
-                  flush=True)
-        train_ds.set_epoch(epoch)
-        sampler = DurationBatchSampler(train_ds.durations(), args.batch_seconds, args.max_batch,
-                                       seed=args.seed + epoch)
-        loader = DataLoader(train_ds, batch_sampler=sampler, **loader_kw)
+        new_aug, n_batches, loader = pending or epoch_loader(epoch, step)
+        pending = None
+        if new_aug is not aug or step == 0:
+            print(f"step {step}: augmentation {'on' if new_aug is not NO_AUGMENT else 'off'}", flush=True)
+        aug = train_ds.aug = new_aug
         for i, batch in enumerate(loader):
+            if prefetch_batches and pending is None and i == max(0, n_batches - prefetch_batches):
+                pending = epoch_loader(epoch + 1, step)
             train_hours = prev_train_hours + (time.time() - t_start) / 3600
             lr = lr_at(step, args, train_hours)
             for g in opt.param_groups:
@@ -431,6 +491,7 @@ def main(argv=None):
                 break
         epoch += 1
     export_best(os.path.join(args.out, "final.pt"))
+    writer.wait()
     print(f"done: step {step}, best dev WER {best_wer:.4f}", flush=True)
 
 

@@ -84,3 +84,33 @@ def test_foreach_ema_matches_loop(model):
     before = {k: v.clone() for k, v in fast.shadow.items()}
     fast.update(m, 10)
     assert any(not torch.equal(before[k], fast.shadow[k]) for k in before)
+
+
+def test_async_checkpoint_writer_snapshots_before_returning(tmp_path):
+    from compass_stt.train import AsyncCheckpointWriter
+
+    w = torch.nn.Parameter(torch.ones(4))
+    writer = AsyncCheckpointWriter()
+    path = str(tmp_path / "ckpt.pt")
+    writer.submit({"w": w, "nested": {"xs": [w * 2]}, "step": 3}, path)
+    with torch.no_grad():
+        w.add_(100.0)  # training keeps going while the file is written
+    writer.wait()
+    got = torch.load(path, weights_only=True)
+    assert got["step"] == 3
+    assert torch.equal(got["w"], torch.ones(4))
+    assert torch.equal(got["nested"]["xs"][0], torch.full((4,), 2.0))
+    assert not (tmp_path / "ckpt.pt.tmp").exists()
+
+
+def test_async_checkpoint_writer_reports_failures(tmp_path):
+    import pytest
+
+    from compass_stt.train import AsyncCheckpointWriter
+
+    writer = AsyncCheckpointWriter()
+    bad = tmp_path / "file"
+    bad.write_text("x")
+    writer.submit({"a": torch.zeros(1)}, str(bad / "sub" / "ckpt.pt"))  # parent is a file
+    with pytest.raises(RuntimeError, match="checkpoint write failed"):
+        writer.wait()

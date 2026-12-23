@@ -15,7 +15,8 @@ from .tokenizer import Tokenizer
 __version__ = "0.1.0"
 
 
-def save_checkpoint(model: CompassSTT, path: str, extra: Optional[dict] = None, half: bool = False) -> None:
+def checkpoint_dict(model: CompassSTT, extra: Optional[dict] = None, half: bool = False) -> dict:
+    """The checkpoint payload that :func:`save_checkpoint` writes."""
     state = model.state_dict()
     if half:
         state = {k: (v.half() if v.is_floating_point() else v) for k, v in state.items()}
@@ -27,10 +28,19 @@ def save_checkpoint(model: CompassSTT, path: str, extra: Optional[dict] = None, 
     }
     if extra:
         ckpt.update(extra)
+    return ckpt
+
+
+def write_checkpoint(ckpt: dict, path: str) -> None:
+    """Write a checkpoint payload atomically (temp file, then rename)."""
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     tmp = path + ".tmp"
     torch.save(ckpt, tmp)
     os.replace(tmp, path)
+
+
+def save_checkpoint(model: CompassSTT, path: str, extra: Optional[dict] = None, half: bool = False) -> None:
+    write_checkpoint(checkpoint_dict(model, extra, half), path)
 
 
 def load_model(path: str, device: Optional[Union[str, torch.device]] = None, state_key: str = "model_state_dict",
