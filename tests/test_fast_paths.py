@@ -114,3 +114,17 @@ def test_async_checkpoint_writer_reports_failures(tmp_path):
     writer.submit({"a": torch.zeros(1)}, str(bad / "sub" / "ckpt.pt"))  # parent is a file
     with pytest.raises(RuntimeError, match="checkpoint write failed"):
         writer.wait()
+
+
+def test_process_priority_is_safe_to_call():
+    import sys
+
+    from compass_stt import process_priority as pp
+
+    res = pp.prefer_fast_cores("normal")  # normal: do not change the test runner's priority
+    if sys.platform == "win32":
+        assert res["power_throttling_off"] is True
+        assert res["priority"] == "normal"
+    else:
+        assert res == {"power_throttling_off": False, "priority": None}
+    pp.worker_init(0)

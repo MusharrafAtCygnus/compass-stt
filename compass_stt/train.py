@@ -37,6 +37,7 @@ from .decoding import DecodingOptions, ctc_greedy_decode, decode
 from .metrics import wer
 from .model import PRESETS, CompassSTT, ModelDimensions
 from .normalizers import EnglishTextNormalizer
+from .process_priority import prefer_fast_cores, worker_init
 from .tokenizer import Tokenizer, train_sentencepiece
 
 
@@ -169,6 +170,19 @@ def evaluate(model: CompassSTT, records: List[dict], tokenizer: Tokenizer, devic
     return out
 
 
+def timed_iter(it, timing: dict):
+    """Yield from ``it``, adding the time spent waiting for each item to ``timing['wait']``."""
+    it = iter(it)
+    while True:
+        t = time.perf_counter()
+        try:
+            item = next(it)
+        except StopIteration:
+            return
+        timing["wait"] = timing.get("wait", 0.0) + time.perf_counter() - t
+        yield item
+
+
 def cpu_snapshot(obj):
     """Deep copy of every tensor in a (nested) checkpoint payload onto the CPU."""
     if torch.is_tensor(obj):
@@ -260,6 +274,10 @@ def main(argv=None):
     p.add_argument("--device-features", default="auto", choices=["auto", "on", "off"],
                    help="compute log-Mel/SpecAugment on the training device (default: on when using CUDA)")
     p.add_argument("--threads", type=int, default=0)
+    p.add_argument("--priority", default="high", choices=["normal", "above_normal", "high"],
+                   help="Windows: priority class of the training process (DataLoader workers stay normal); "
+                        "power throttling (efficiency mode) is always turned off so the scheduler keeps the "
+                        "GPU-feeding thread on fast cores")
     p.add_argument("--seed", type=int, default=0)
     # bookkeeping
     p.add_argument("--log-every", type=int, default=50)
@@ -268,6 +286,8 @@ def main(argv=None):
     p.add_argument("--save-every", type=int, default=1000)
     args = p.parse_args(argv)
 
+    if sys.platform == "win32":
+        print(f"process: {prefer_fast_cores(args.priority)}", flush=True)
     os.makedirs(args.out, exist_ok=True)
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -354,7 +374,7 @@ def main(argv=None):
     loader_kw = dict(collate_fn=collate, num_workers=args.workers,
                      pin_memory=device.type == "cuda")
     if args.workers > 0:
-        loader_kw.update(persistent_workers=False, prefetch_factor=4)
+        loader_kw.update(persistent_workers=False, prefetch_factor=4, worker_init_fn=worker_init)
 
     fwd_model = torch.compile(model) if args.compile else model
     log_path = os.path.join(args.out, "log.jsonl")
@@ -393,6 +413,10 @@ def main(argv=None):
         return ds.aug, len(sampler), iter(DataLoader(ds, batch_sampler=sampler, **loader_kw))
 
     writer = AsyncCheckpointWriter()
+    # per-interval timing: host time waiting for data, and the GPU-timeline span of each step
+    timing: dict = {}
+    use_events = device.type == "cuda"
+    step_events: list = []
     done = False
     n_oom = 0
     model.train()
@@ -404,7 +428,10 @@ def main(argv=None):
         if new_aug is not aug or step == 0:
             print(f"step {step}: augmentation {'on' if new_aug is not NO_AUGMENT else 'off'}", flush=True)
         aug = train_ds.aug = new_aug
-        for i, batch in enumerate(loader):
+        for i, batch in enumerate(timed_iter(loader, timing)):
+            if use_events:
+                ev_start = torch.cuda.Event(enable_timing=True)
+                ev_start.record()
             if prefetch_batches and pending is None and i == max(0, n_batches - prefetch_batches):
                 pending = epoch_loader(epoch + 1, step)
             train_hours = prev_train_hours + (time.time() - t_start) / 3600
@@ -445,6 +472,10 @@ def main(argv=None):
             opt.zero_grad(set_to_none=True)
             if ema is not None:
                 ema.update(model, step)
+            if use_events:
+                ev_end = torch.cuda.Event(enable_timing=True)
+                ev_end.record()
+                step_events.append((ev_start, ev_end))
             step += 1
 
             if step % args.log_every == 0:
@@ -456,6 +487,22 @@ def main(argv=None):
                        "gnorm": float(gnorm),
                        "audio_x_realtime": agg["audio_s"] / max(dt, 1e-6),
                        "elapsed_h": (time.time() - t_start) / 3600, "rss_gb": _rss_gb()}
+                rec["data_wait_frac"] = round(timing.pop("wait", 0.0) / max(dt, 1e-6), 3)
+                if step_events:
+                    step_events[-1][1].synchronize()
+                    gpu_s = sum(a.elapsed_time(b) for a, b in step_events) / 1000.0
+                    rec["gpu_span_frac"] = round(gpu_s / max(dt, 1e-6), 3)
+                    rec["gpu_ms_per_step"] = round(1000.0 * gpu_s / len(step_events), 1)
+                    step_events.clear()
+                if device.type == "cuda":
+                    # allocator health: rising mallocs/retries mean the caching allocator is
+                    # thrashing on varying batch shapes (slow, especially under Windows WDDM)
+                    ms = torch.cuda.memory_stats(device)
+                    rec.update(cuda_mallocs=int(ms.get("num_device_alloc", 0)),
+                               cuda_alloc_retries=int(ms.get("num_alloc_retries", 0)),
+                               cuda_reserved_gb=round(ms.get("reserved_bytes.all.current", 0) / 2**30, 2),
+                               batch_items=int(batch["tokens"].shape[0]),
+                               batch_frames=int(batch["mel_lengths"].max()))
                 print(json.dumps({k: (round(v, 5) if isinstance(v, float) else v) for k, v in rec.items()}),
                       flush=True)
                 with open(log_path, "a") as f:
