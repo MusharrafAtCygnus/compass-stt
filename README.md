@@ -44,6 +44,7 @@ Architecture, code and recipes are complete and tested. **Matching or beating Wh
 on training data and GPU time, not code.** Whisper was trained on 680,000 hours of audio.
 
 **Results** ([full report](docs/RESULTS.md)): `tiny` (27 M) trained on one RTX 3090 on LibriSpeech.
+Weights: [huggingface.co/musharrafatcygnus/compass-stt-tiny-en](https://huggingface.co/musharrafatcygnus/compass-stt-tiny-en) (`model.pt`, 108 MB).
 Same utterances, normaliser and beam size (5) for every system:
 
 | WER (%) | test-clean | test-other | params | training audio |
