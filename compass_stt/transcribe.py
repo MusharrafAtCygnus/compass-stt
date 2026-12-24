@@ -21,7 +21,7 @@ from typing import List, Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 
-from .audio import (FRAMES_PER_SECOND, HOP_LENGTH, N_FRAMES, SAMPLE_RATE, TIME_PRECISION, load_audio,
+from .audio import (FRAMES_PER_SECOND, HOP_LENGTH, N_FRAMES, N_SAMPLES, SAMPLE_RATE, TIME_PRECISION, load_audio,
                     log_mel_spectrogram)
 from .decoding import DecodingOptions, DecodingResult, decode
 
@@ -67,14 +67,31 @@ def transcribe(
     language: Optional[str] = "en",
     without_timestamps: bool = False,
     fp16: bool = False,
+    chunking: str = "auto",
 ) -> dict:
     """Transcribe an audio file or waveform of any length.
+
+    ``chunking``: ``"vad"`` cuts the audio at pauses into utterances of at most 25 s and
+    decodes each one whole (robust on long recordings: no audio is skipped); ``"window"``
+    is the Whisper-style sliding 30 s window driven by predicted timestamps; ``"auto"``
+    (default) uses ``"vad"`` for audio longer than 30 s and ``"window"`` otherwise.
 
     Returns ``{"text", "segments": [{"id", "start", "end", "text", ...}], "language"}``.
     """
     tokenizer = model.tokenizer
     if isinstance(audio, str):
         audio = load_audio(audio)
+    if chunking not in ("auto", "vad", "window"):
+        raise ValueError(f"chunking must be 'auto', 'vad' or 'window', not {chunking!r}")
+    n_samples = audio.shape[-1]
+    if chunking == "vad" or (chunking == "auto" and n_samples > N_SAMPLES):
+        result = _transcribe_vad(model, audio, temperature=temperature, beam_size=beam_size,
+                                 initial_prompt=initial_prompt, no_speech_threshold=no_speech_threshold,
+                                 logprob_threshold=logprob_threshold,
+                                 compression_ratio_threshold=compression_ratio_threshold, verbose=verbose)
+        if result["segments"] or chunking == "vad":
+            return result
+        # no speech found by the VAD (e.g. a very quiet recording): fall back to the window decoder
     mel = log_mel_spectrogram(audio, n_mels=model.dims.n_mels)  # (n_mels, T)
     total_frames = mel.shape[-1]
     temps = (temperature,) if isinstance(temperature, (int, float)) else tuple(temperature)
@@ -180,6 +197,34 @@ def transcribe(
     return {"text": text, "segments": segments, "language": language}
 
 
+def _transcribe_vad(model, audio, *, temperature, beam_size, initial_prompt, no_speech_threshold, logprob_threshold,
+                    compression_ratio_threshold, verbose) -> dict:
+    from .streaming import StreamingTranscriber
+
+    x = audio.detach().cpu().numpy() if isinstance(audio, torch.Tensor) else np.asarray(audio)
+    x = x.astype(np.float32, copy=False)
+    peak = float(np.abs(x).max()) if x.size else 0.0
+    if 0 < peak < 0.5:  # quiet recordings: bring speech above the VAD's absolute floor
+        x = x * (0.9 / peak)
+    temps = (temperature,) if isinstance(temperature, (int, float)) else tuple(temperature)
+    st = StreamingTranscriber(model, partials=False, endpoint_ms=400, max_utterance_s=25.0, beam_size=beam_size or 1,
+                              temperatures=temps, prompt=initial_prompt,
+                              no_speech_threshold=no_speech_threshold if no_speech_threshold is not None else 1.1,
+                              logprob_threshold=logprob_threshold if logprob_threshold is not None else -1e9,
+                              compression_ratio_threshold=compression_ratio_threshold or 1e9)
+    segments = []
+    for e in st.feed(x) + st.flush():
+        if e["type"] != "final":
+            continue
+        seg = {"id": len(segments), "start": e["start"], "end": e["end"], "text": e["text"],
+               "avg_logprob": e.get("avg_logprob"), "no_speech_prob": e.get("no_speech_prob"),
+               "temperature": e.get("temperature")}
+        segments.append(seg)
+        if verbose:
+            print(f"[{format_timestamp(seg['start'])} --> {format_timestamp(seg['end'])}] {seg['text']}")
+    return {"text": " ".join(s["text"] for s in segments).strip(), "segments": segments, "language": "en"}
+
+
 # ---------------------------------------------------------------------------
 # Output writers
 # ---------------------------------------------------------------------------
@@ -237,6 +282,8 @@ def cli(argv=None):
     p.add_argument("--initial-prompt", default=None)
     p.add_argument("--no-condition-on-previous-text", action="store_true")
     p.add_argument("--without-timestamps", action="store_true")
+    p.add_argument("--chunking", default="auto", choices=["auto", "vad", "window"],
+                   help="long audio: cut at pauses (vad) or slide 30 s windows (window); auto = vad above 30 s")
     p.add_argument("--threads", type=int, default=0)
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args(argv)
@@ -256,7 +303,7 @@ def cli(argv=None):
                             language=None if args.language == "auto" else args.language,
                             initial_prompt=args.initial_prompt,
                             condition_on_previous_text=not args.no_condition_on_previous_text,
-                            without_timestamps=args.without_timestamps)
+                            without_timestamps=args.without_timestamps, chunking=args.chunking)
         base = os.path.join(args.output_dir, os.path.splitext(os.path.basename(path))[0])
         formats = sorted(WRITERS) if args.output_format == "all" else [args.output_format]
         for fmt in formats:

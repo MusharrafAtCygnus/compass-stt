@@ -6,7 +6,34 @@ from typing import Iterable, List, Sequence, Tuple
 
 
 def edit_distance(ref: Sequence, hyp: Sequence) -> Tuple[int, int, int, int]:
-    """Return (distance, substitutions, deletions, insertions) by Levenshtein alignment."""
+    """Return (distance, substitutions, deletions, insertions) by Levenshtein alignment.
+
+    Uses rapidfuzz (C++, bit-parallel) when installed: long-form transcripts of an hour of
+    audio (10k words, 50k characters) take milliseconds instead of hours.
+    """
+    fast = _fast_edit_distance(ref, hyp)
+    if fast is not None:
+        return fast
+    return _python_edit_distance(ref, hyp)
+
+
+def _fast_edit_distance(ref: Sequence, hyp: Sequence):
+    try:
+        from rapidfuzz.distance import Levenshtein
+    except ImportError:
+        return None
+    s = d = i = 0
+    for op in Levenshtein.editops(list(ref), list(hyp)):
+        if op.tag == "replace":
+            s += 1
+        elif op.tag == "delete":
+            d += 1
+        else:
+            i += 1
+    return s + d + i, s, d, i
+
+
+def _python_edit_distance(ref: Sequence, hyp: Sequence) -> Tuple[int, int, int, int]:
     n, m = len(ref), len(hyp)
     # dp rows of (cost, S, D, I)
     prev = [(j, 0, 0, j) for j in range(m + 1)]

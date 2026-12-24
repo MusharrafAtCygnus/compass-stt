@@ -15,6 +15,7 @@ dependencies = [
     "numpy",
     "soundfile",
     "sentencepiece",
+    "rapidfuzz>=3",
 ]
 
 [project.optional-dependencies]

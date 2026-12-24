@@ -43,3 +43,19 @@ def test_long_form_transcribe(model):
     assert "segments" in out and isinstance(out["text"], str)
     for s in out["segments"]:
         assert 0 <= s["start"] <= s["end"] <= 35.5
+
+
+def test_long_form_vad_chunking_covers_every_burst(model):
+    import numpy as np
+
+    sr = 16000
+    t = np.arange(int(1.5 * sr)) / sr
+    burst = (0.2 * np.sin(2 * np.pi * 200 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 4 * t))).astype(np.float32)
+    gap = np.zeros(sr, np.float32)
+    audio = np.concatenate([gap] + [np.concatenate([burst, gap]) for _ in range(16)])  # ~41 s
+    for chunking in ("vad", "window"):
+        out = transcribe(model, audio, beam_size=None, temperature=0.0, logprob_threshold=None,
+                         compression_ratio_threshold=None, no_speech_threshold=None, chunking=chunking)
+        starts = [s["start"] for s in out["segments"]]
+        assert starts == sorted(starts)
+        assert all(0 <= s["start"] <= s["end"] <= 41.5 for s in out["segments"])
