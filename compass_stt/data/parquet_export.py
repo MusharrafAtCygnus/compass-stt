@@ -113,8 +113,20 @@ def export_shard(job: Dict) -> Dict:
     shard_dir = os.path.join(out, stem)
     os.makedirs(shard_dir, exist_ok=True)
     os.makedirs(man_dir, exist_ok=True)
-    pf = pq.ParquetFile(src)
     lines = []
+    # read through an explicit handle closed before the source may be deleted (Windows locks open files)
+    with open(src, "rb") as fh:
+        _read_rows(pq.ParquetFile(fh), shard_dir, kind, get_text, get_dur, get_id, summary, lines)
+    tmp = man + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + ("\n" if lines else ""))
+    os.replace(tmp, man)
+    summary["written"] = len(lines)
+    _maybe_delete(src, job, [json.loads(l) for l in lines])
+    return summary
+
+
+def _read_rows(pf, shard_dir, kind, get_text, get_dur, get_id, summary, lines) -> None:
     i = -1
     for g in range(pf.metadata.num_row_groups):
         for r in pf.read_row_group(g).to_pylist():
@@ -143,13 +155,6 @@ def export_shard(job: Dict) -> Dict:
                     rec[k.replace("_id", "")] = r[k]
             lines.append(json.dumps(rec, ensure_ascii=False))
             summary["hours"] += float(dur) / 3600
-    tmp = man + ".part"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + ("\n" if lines else ""))
-    os.replace(tmp, man)
-    summary["written"] = len(lines)
-    _maybe_delete(src, job, [json.loads(l) for l in lines])
-    return summary
 
 
 def _maybe_delete(src: str, job: Dict, recs) -> None:
