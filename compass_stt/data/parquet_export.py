@@ -96,7 +96,12 @@ def _safe(s: str) -> str:
 
 def export_shard(job: Dict) -> Dict:
     """One parquet file -> audio files + ``<out>/_manifests/<shard>.jsonl``. Returns a summary."""
+    import pyarrow as pa
     import pyarrow.parquet as pq
+
+    # Arrow's default (mimalloc) pool keeps freed audio buffers; the system allocator returns them,
+    # so a worker peaks at ~one row group of audio instead of several GB.
+    pa.set_memory_pool(pa.system_memory_pool())
 
     src, out, kind = job["src"], job["out"], job["kind"]
     stem = os.path.splitext(os.path.basename(src))[0]
@@ -116,7 +121,7 @@ def export_shard(job: Dict) -> Dict:
     lines = []
     # read through an explicit handle closed before the source may be deleted (Windows locks open files)
     with open(src, "rb") as fh:
-        _read_rows(pq.ParquetFile(fh), shard_dir, kind, get_text, get_dur, get_id, summary, lines)
+        _read_rows(pq.ParquetFile(fh, buffer_size=1 << 20, pre_buffer=False), shard_dir, kind, get_text, get_dur, get_id, summary, lines)
     tmp = man + ".part"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + ("\n" if lines else ""))
@@ -128,8 +133,9 @@ def export_shard(job: Dict) -> Dict:
 
 def _read_rows(pf, shard_dir, kind, get_text, get_dur, get_id, summary, lines) -> None:
     i = -1
-    for g in range(pf.metadata.num_row_groups):
-        for r in pf.read_row_group(g).to_pylist():
+    # small batches: a whole row group of audio can be several GB per worker
+    for batch in pf.iter_batches(batch_size=64):
+        for r in batch.to_pylist():
             i += 1
             summary["rows"] += 1
             a = r.get("audio") or {}
