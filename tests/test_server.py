@@ -102,3 +102,73 @@ def test_loads_checkpoint_from_disk(model, tmp_path):
     with TestClient(create_app(ServerConfig(model_path=str(path), device="cpu", beam_size=1))) as c:
         assert c.get("/readyz").status_code == 200
         assert _post(c).status_code == 200
+
+
+# ----------------------------------------------------------------------------- streaming
+def _speech_like(seconds: float, sr: int) -> np.ndarray:
+    t = np.arange(int(seconds * sr)) / sr
+    return (0.2 * np.sin(2 * np.pi * 180 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 3 * t))).astype(np.float32)
+
+
+def _stream_audio(sr: int) -> np.ndarray:
+    quiet = np.zeros(int(0.8 * sr), np.float32)
+    return np.concatenate([quiet, _speech_like(1.0, sr), quiet, _speech_like(0.8, sr), quiet])
+
+
+def test_stream_pcm16(model):
+    with _client(model) as c, c.websocket_connect("/v1/audio/stream?sample_rate=16000&encoding=pcm_s16le") as ws:
+        ready = ws.receive_json()
+        assert ready["type"] == "ready" and ready["sample_rate"] == 16000
+        pcm = (_stream_audio(16000) * 32767).astype("<i2").tobytes()
+        for i in range(0, len(pcm), 640):  # 20 ms frames
+            ws.send_bytes(pcm[i:i + 640])
+        ws.send_json({"type": "close"})
+        events = []
+        while True:
+            e = ws.receive_json()
+            events.append(e)
+            if e["type"] == "closed":
+                break
+        starts = [e for e in events if e["type"] == "speech_start"]
+        assert len(starts) == 2, events  # two bursts separated by silence
+        assert all(0.4 < s["start"] < 3.2 for s in starts)  # includes 300 ms pre-roll
+        assert events[-1]["audio_s"] > 3.0
+        assert "compass_stt_stream_audio_seconds_total" in c.get("/metrics").text
+
+
+def test_stream_twilio_mulaw(model):
+    import base64
+
+    from compass_stt.telephony import mulaw_decode
+
+    x = _stream_audio(8000)
+    # encode with the inverse of the bit-exact decode table
+    table = mulaw_decode(bytes(range(256)))
+    codes = np.abs(table[None, :] - x[:, None]).argmin(axis=1).astype(np.uint8).tobytes()
+    with _client(model) as c, c.websocket_connect("/v1/audio/stream?sample_rate=8000&encoding=mulaw") as ws:
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_text(json.dumps({"event": "connected"}))
+        for i in range(0, len(codes), 160):
+            ws.send_text(json.dumps({"event": "media", "media": {"payload": base64.b64encode(codes[i:i + 160]).decode()}}))
+        ws.send_text(json.dumps({"event": "stop"}))
+        types = []
+        while True:
+            e = ws.receive_json()
+            types.append(e["type"])
+            if e["type"] == "closed":
+                break
+        assert types.count("speech_start") == 2
+
+
+def test_stream_auth_and_bad_params(model):
+    from starlette.websockets import WebSocketDisconnect
+
+    with _client(model, api_keys=["k1"]) as c:
+        with pytest.raises(WebSocketDisconnect):
+            with c.websocket_connect("/v1/audio/stream") as ws:
+                ws.receive_json()
+        with c.websocket_connect("/v1/audio/stream?token=k1") as ws:
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_json({"type": "close"})
+        with c.websocket_connect("/v1/audio/stream?token=k1&encoding=opus") as ws:
+            assert ws.receive_json()["type"] == "error"

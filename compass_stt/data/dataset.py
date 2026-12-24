@@ -57,7 +57,7 @@ class AugmentConfig:
     noise_prob: float = 0.6
     snr_db: Sequence[float] = (3.0, 40.0)
     reverb_prob: float = 0.3
-    telephone_prob: float = 0.08
+    telephone_prob: float = 0.08  # G.711 phone line: 8 kHz, voice band, companding, packet loss
     concat_prob: float = 0.35  # build a multi-utterance clip (timestamps)
     max_concat: int = 4
     nospeech_prob: float = 0.02
@@ -122,12 +122,15 @@ def augment_waveform(x: np.ndarray, cfg: AugmentConfig, rng: np.random.Generator
         rir = synthetic_rir(rng)
         y = np.convolve(x, rir)[: len(x)] if len(rir) < 64 else _fftconv(x, rir)
         x = y / (np.abs(y).max() + 1e-8) * (np.abs(x).max() + 1e-8)
-    if cfg.telephone_prob and rng.random() < cfg.telephone_prob:
-        x = _resample(_resample(x, SAMPLE_RATE, 8000), 8000, SAMPLE_RATE)[: len(x)]
+    # background noise is added at the talker's end, i.e. before the phone line
     if cfg.noise_prob and rng.random() < cfg.noise_prob:
         snr = rng.uniform(*cfg.snr_db)
         sig = np.sqrt(np.mean(x ** 2)) + 1e-8
         x = x + colored_noise(len(x), rng) * sig / (10 ** (snr / 20))
+    if cfg.telephone_prob and rng.random() < cfg.telephone_prob:
+        from ..telephony import telephone_channel
+
+        x = telephone_channel(x, rng)
     if cfg.gain_db:
         x = x * (10 ** (rng.uniform(-cfg.gain_db, cfg.gain_db) / 20))
     peak = np.abs(x).max()

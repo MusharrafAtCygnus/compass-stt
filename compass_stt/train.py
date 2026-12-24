@@ -268,6 +268,9 @@ def main(argv=None):
                         "blanks on real speech; 0 = augment from the start")
     p.add_argument("--concat-prob", type=float, default=0.35)
     p.add_argument("--timestamp-prob", type=float, default=0.5)
+    p.add_argument("--telephone-prob", type=float, default=0.08,
+                   help="share of utterances passed through a simulated phone line (G.711, 8 kHz, packet loss)")
+    p.add_argument("--noise-prob", type=float, default=0.6)
     p.add_argument("--amp", default="auto", choices=["auto", "off", "bf16", "fp16"])
     p.add_argument("--compile", action="store_true")
     p.add_argument("--workers", type=int, default=2)
@@ -362,7 +365,9 @@ def main(argv=None):
         print(f"resumed from step {step}", flush=True)
 
     full_aug = NO_AUGMENT if args.no_augment else AugmentConfig(concat_prob=args.concat_prob,
-                                                                 timestamp_prob=args.timestamp_prob)
+                                                                 timestamp_prob=args.timestamp_prob,
+                                                                 telephone_prob=args.telephone_prob,
+                                                                 noise_prob=args.noise_prob)
 
     def aug_for(at_step: int) -> AugmentConfig:
         return full_aug if at_step >= args.augment_from_step else NO_AUGMENT

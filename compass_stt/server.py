@@ -22,7 +22,26 @@ Configuration (environment variables; CLI flags of ``compass-stt-serve`` overrid
 ``COMPASS_REQUEST_TIMEOUT``    900         seconds before a request returns 504
 ``COMPASS_BEAM_SIZE``          5           default beam size
 ``COMPASS_LOG_LEVEL``          INFO
+``COMPASS_MAX_STREAMS``        16          concurrent ``/v1/audio/stream`` connections
+``COMPASS_STREAM_THREADS``     4           worker threads decoding streams
+``COMPASS_STREAM_IDLE_S``      30          close a stream that sends nothing for this long
+``COMPASS_MAX_STREAM_S``       14400       maximum audio per stream (4 h)
 =============================  ==========  ===================================================
+
+Real-time streaming (voice agents, live calls) is a WebSocket at ``/v1/audio/stream``::
+
+    ws://host:8000/v1/audio/stream?sample_rate=8000&encoding=mulaw&partials=true
+
+Send audio as binary frames (raw samples in ``encoding``), or as text frames
+``{"type": "audio", "audio": "<base64>"}``, or Twilio Media Streams messages
+(``{"event": "media", "media": {"payload": ...}}``, forwarded unchanged). Send
+``{"type": "flush"}`` to finalise the current utterance and ``{"type": "close"}``
+(or Twilio's ``stop``) to end. The server sends ``ready``, then ``speech_start`` /
+``partial`` / ``final`` events (see :mod:`compass_stt.streaming`), and ``closed``.
+Query parameters: ``sample_rate`` (8000/16000/...), ``encoding`` (``pcm_s16le``,
+``mulaw``, ``alaw``, ``float32``), ``partials``, ``endpoint_ms``, ``beam_size``,
+``prompt`` (domain words). Auth: ``Authorization: Bearer`` header, or ``?token=`` for
+clients that cannot set headers.
 
 Inference runs in a worker thread, so the event loop keeps serving health checks and
 metrics while a long file is being transcribed. Scale out with more processes/replicas
@@ -73,6 +92,10 @@ class ServerConfig:
     max_queue: int = 16
     request_timeout: float = 900.0
     beam_size: int = 5
+    max_streams: int = 16
+    stream_threads: int = 4
+    stream_idle_s: float = 30.0
+    max_stream_s: float = 14400.0
 
     @classmethod
     def from_env(cls) -> "ServerConfig":
@@ -88,6 +111,10 @@ class ServerConfig:
             max_queue=max(0, _env_int("COMPASS_MAX_QUEUE", 16)),
             request_timeout=_env_float("COMPASS_REQUEST_TIMEOUT", 900.0),
             beam_size=max(1, _env_int("COMPASS_BEAM_SIZE", 5)),
+            max_streams=max(1, _env_int("COMPASS_MAX_STREAMS", 16)),
+            stream_threads=max(1, _env_int("COMPASS_STREAM_THREADS", 4)),
+            stream_idle_s=_env_float("COMPASS_STREAM_IDLE_S", 30.0),
+            max_stream_s=_env_float("COMPASS_MAX_STREAM_S", 14400.0),
         )
 
 
@@ -107,6 +134,9 @@ class Metrics:
         self.latency_sum = 0.0
         self.in_flight = 0
         self.queued = 0
+        self.streams_active = 0
+        self.stream_finals = 0
+        self.stream_audio_seconds = 0.0
 
     def observe(self, status: int, latency: float, audio_s: float = 0.0, infer_s: float = 0.0) -> None:
         with self._lock:
@@ -152,6 +182,15 @@ class Metrics:
                 "# HELP compass_stt_model_loaded 1 when the model is ready.",
                 "# TYPE compass_stt_model_loaded gauge",
                 f"compass_stt_model_loaded {int(model_loaded)}",
+                "# HELP compass_stt_streams_active Open real-time streams.",
+                "# TYPE compass_stt_streams_active gauge",
+                f"compass_stt_streams_active {self.streams_active}",
+                "# HELP compass_stt_stream_finals_total Final transcripts sent on streams.",
+                "# TYPE compass_stt_stream_finals_total counter",
+                f"compass_stt_stream_finals_total {self.stream_finals}",
+                "# HELP compass_stt_stream_audio_seconds_total Seconds of audio received on closed streams.",
+                "# TYPE compass_stt_stream_audio_seconds_total counter",
+                f"compass_stt_stream_audio_seconds_total {self.stream_audio_seconds:.3f}",
             ]
         return "\n".join(out) + "\n"
 
@@ -179,7 +218,7 @@ def format_result(result: dict, response_format: str, duration: float) -> tuple:
 def create_app(config: Optional[ServerConfig] = None, model=None):
     """Build the FastAPI app. ``model`` may be passed in (tests); otherwise it is loaded
     from ``config.model_path`` at startup."""
-    from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+    from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket
     from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
     cfg = config or ServerConfig.from_env()
@@ -211,12 +250,17 @@ def create_app(config: Optional[ServerConfig] = None, model=None):
         response.headers["x-request-id"] = rid
         return response
 
-    def _check_auth(request: Request) -> None:
+    def _authorized(headers, query=None) -> bool:
         if not cfg.api_keys:
-            return
-        auth = request.headers.get("authorization", "")
+            return True
+        auth = headers.get("authorization", "")
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if not any(secrets.compare_digest(token, k) for k in cfg.api_keys):
+        if not token and query is not None:
+            token = query.get("token", "")
+        return any(secrets.compare_digest(token, k) for k in cfg.api_keys)
+
+    def _check_auth(request: Request) -> None:
+        if not _authorized(request.headers):
             raise HTTPException(status_code=401, detail="invalid or missing API key",
                                 headers={"WWW-Authenticate": "Bearer"})
 
@@ -331,7 +375,140 @@ def create_app(config: Optional[ServerConfig] = None, model=None):
         finally:
             metrics.observe(status, time.time() - t0, audio_s if status == 200 else 0.0, infer_s)
 
+    from concurrent.futures import ThreadPoolExecutor
+
+    stream_pool = ThreadPoolExecutor(max_workers=cfg.stream_threads, thread_name_prefix="stream")
+    streams = {"active": 0, "total": 0}
+
+    @app.websocket("/v1/audio/stream")
+    async def stream(ws: WebSocket):
+        await _stream_session(ws, cfg, state, metrics, streams, stream_pool, _authorized)
+
     return app
+
+
+async def _stream_session(ws, cfg: "ServerConfig", state: dict, metrics: "Metrics", streams: dict, pool,
+                          authorized) -> None:
+    import base64
+
+    from starlette.websockets import WebSocketDisconnect
+
+    from .streaming import StreamingConfig, StreamingTranscriber
+
+    q = ws.query_params
+    if not authorized(ws.headers, q):
+        await ws.close(code=1008, reason="invalid or missing API key")
+        return
+    if state["model"] is None:
+        await ws.close(code=1013, reason="model not ready")
+        return
+    if streams["active"] >= cfg.max_streams:
+        await ws.close(code=1013, reason="too many streams, retry later")
+        return
+
+    def _bool(v: Optional[str], default: bool) -> bool:
+        return default if v is None else v.lower() in ("1", "true", "yes", "on")
+
+    try:
+        scfg = StreamingConfig(
+            sample_rate=int(q.get("sample_rate", 16000)), encoding=q.get("encoding", "pcm_s16le"),
+            partials=_bool(q.get("partials"), True), endpoint_ms=int(q.get("endpoint_ms", 600)),
+            beam_size=max(1, min(16, int(q.get("beam_size", cfg.beam_size)))), prompt=q.get("prompt") or None)
+        st = StreamingTranscriber(state["model"], scfg)
+    except (ValueError, TypeError) as e:
+        await ws.accept()
+        await ws.send_json({"type": "error", "message": str(e)})
+        await ws.close(code=1003)
+        return
+
+    await ws.accept()
+    sid = uuid.uuid4().hex
+    streams["active"] += 1
+    streams["total"] += 1
+    metrics.streams_active = streams["active"]
+    loop = asyncio.get_running_loop()
+    t0 = time.time()
+    log.info(json.dumps({"event": "stream_open", "session_id": sid, "sample_rate": scfg.sample_rate,
+                         "encoding": scfg.encoding}))
+    await ws.send_json({"type": "ready", "session_id": sid, "sample_rate": scfg.sample_rate,
+                        "encoding": scfg.encoding, "partials": scfg.partials})
+    work: "asyncio.Queue" = asyncio.Queue()
+    reason = "client closed"
+
+    async def worker():
+        while True:
+            item = await work.get()
+            if item is None:
+                return
+            kind, payload = item
+            fn = st.flush if kind == "flush" else (lambda p=payload: st.feed(p))
+            events = await loop.run_in_executor(pool, fn)
+            for e in events:
+                if e["type"] == "final":
+                    metrics.stream_finals += 1
+                await ws.send_json(e)
+
+    task = asyncio.create_task(worker())
+    try:
+        while True:
+            try:
+                msg = await asyncio.wait_for(ws.receive(), timeout=cfg.stream_idle_s)
+            except asyncio.TimeoutError:
+                reason = "idle timeout"
+                break
+            if msg.get("type") == "websocket.disconnect":
+                reason = "client disconnected"
+                break
+            data = msg.get("bytes")
+            if data is None and msg.get("text") is not None:
+                try:
+                    m = json.loads(msg["text"])
+                except ValueError:
+                    await ws.send_json({"type": "error", "message": "text frames must be JSON"})
+                    continue
+                kind = m.get("type") or m.get("event")
+                if kind == "audio":
+                    data = base64.b64decode(m.get("audio", ""))
+                elif kind == "media":  # Twilio Media Streams
+                    data = base64.b64decode((m.get("media") or {}).get("payload", ""))
+                elif kind == "flush":
+                    await work.put(("flush", None))
+                    continue
+                elif kind in ("close", "stop"):
+                    reason = "client close"
+                    break
+                else:  # Twilio "connected"/"start"/"mark" etc.
+                    continue
+            if data:
+                if st.stats["audio_s"] > cfg.max_stream_s:
+                    reason = "stream too long"
+                    break
+                await work.put(("audio", data))
+                backlog = work.qsize() * (len(data) / max(1, scfg.sample_rate * (1 if scfg.encoding in
+                                                                                  ("mulaw", "ulaw", "alaw") else 2)))
+                if backlog > 30:
+                    reason = "server overloaded"
+                    break
+        await work.put(("flush", None))
+        await work.put(None)
+        await task
+        await ws.send_json({"type": "closed", "reason": reason, "audio_s": round(st.stats["audio_s"], 2),
+                            "finals": int(st.stats["finals"])})
+        await ws.close()
+    except WebSocketDisconnect:
+        task.cancel()
+    except Exception:
+        task.cancel()
+        log.exception(json.dumps({"event": "stream_error", "session_id": sid}))
+        with contextlib.suppress(Exception):
+            await ws.close(code=1011)
+    finally:
+        streams["active"] -= 1
+        metrics.streams_active = streams["active"]
+        metrics.stream_audio_seconds += st.stats["audio_s"]
+        log.info(json.dumps({"event": "stream_close", "session_id": sid, "reason": reason,
+                             "audio_s": round(st.stats["audio_s"], 2), "decode_s": round(st.stats["decode_s"], 3),
+                             "finals": int(st.stats["finals"]), "wall_s": round(time.time() - t0, 2)}))
 
 
 def _json_default(o):
