@@ -167,12 +167,47 @@ def spec_augment(mel: torch.Tensor, cfg: AugmentConfig, rng: np.random.Generator
     return mel
 
 
+class CompactRecords:
+    """A read-only list of manifest records packed into one bytes blob (plus offsets).
+
+    A Python list of millions of dicts costs ~2 KB per record, and on Windows every DataLoader
+    worker gets its own copy; packed records cost ~10x less and pickle to workers quickly.
+    Only the fields training uses are kept. Indexing returns a fresh dict.
+    """
+
+    KEEP = ("audio", "text", "duration", "language", "offset")
+
+    def __init__(self, records: Sequence[dict]):
+        parts, offs, n = [], [0], 0
+        for r in records:
+            b = json.dumps({k: r[k] for k in self.KEEP if k in r}, ensure_ascii=False,
+                           separators=(",", ":")).encode("utf-8")
+            parts.append(b)
+            n += len(b)
+            offs.append(n)
+        self._blob = b"".join(parts)
+        self._offs = np.asarray(offs, dtype=np.int64)
+
+    def __len__(self) -> int:
+        return len(self._offs) - 1
+
+    def __getitem__(self, i: int) -> dict:
+        if i < 0:
+            i += len(self)
+        if not 0 <= i < len(self):
+            raise IndexError(i)
+        return json.loads(self._blob[self._offs[i]:self._offs[i + 1]])
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+
 class SpeechDataset(Dataset):
     def __init__(self, records: List[dict], tokenizer: Tokenizer, augment: AugmentConfig = NO_AUGMENT,
                  n_mels: int = 80, max_text_len: int = 440, max_seconds: float = 29.5, seed: int = 0,
                  return_audio: bool = False):
         self.return_audio = return_audio  # leave feature extraction to the trainer (e.g. on GPU)
-        self.records = records
+        self.records = records if isinstance(records, CompactRecords) else CompactRecords(records)
         self.tokenizer = tokenizer
         self.aug = augment
         self.n_mels = n_mels
@@ -181,7 +216,7 @@ class SpeechDataset(Dataset):
         self.seed = seed
         self.epoch = 0
         self._text_cache: Dict[int, List[int]] = {}
-        self._durs = [float(r.get("duration", 5.0)) for r in records]
+        self._durs = [float(r.get("duration", 5.0)) for r in self.records]
         self.set_epoch(0)
 
     def __len__(self) -> int:
