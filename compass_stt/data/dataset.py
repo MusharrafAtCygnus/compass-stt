@@ -462,6 +462,7 @@ class DurationBatchSampler(Sampler[List[int]]):
         self.seed = seed
         self.bucket_size = bucket_size
         self.epoch = 0
+        self.start = 0  # batches of this epoch already consumed (resume mid-epoch)
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
@@ -490,7 +491,7 @@ class DurationBatchSampler(Sampler[List[int]]):
         return batches
 
     def __iter__(self) -> Iterator[List[int]]:
-        return iter(self._batches())
+        return iter(self._batches()[self.start:])
 
     def __len__(self) -> int:
-        return len(self._batches())
+        return max(0, len(self._batches()) - self.start)

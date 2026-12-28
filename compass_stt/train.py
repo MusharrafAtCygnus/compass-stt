@@ -353,11 +353,14 @@ def main(argv=None):
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
     ema = EMA(model, args.ema) if args.ema > 0 else None
     step, epoch, best_wer = 0, 0, float("inf")
+    epoch_batches = 0
     prev_train_hours = 0.0
     if resume_ckpt is not None:
         prev_train_hours = float(resume_ckpt.get("train_hours", 0.0))
         opt.load_state_dict(resume_ckpt["optimizer"])
         step, epoch = resume_ckpt["step"], resume_ckpt["epoch"]
+        # continue the epoch where it stopped instead of replaying its first batches
+        epoch_batches = int(resume_ckpt.get("epoch_batches", 0))
         best_wer = resume_ckpt.get("best_wer", best_wer)
         if ema is not None and "ema_state_dict" in resume_ckpt:
             ema.shadow = {k: v.float().to(device) for k, v in resume_ckpt["ema_state_dict"].items()
@@ -388,7 +391,8 @@ def main(argv=None):
     agg = {"loss": 0.0, "ce": 0.0, "ctc": 0.0, "acc": 0.0, "n": 0, "audio_s": 0.0}
 
     def save(path, extra=None):
-        payload = {"optimizer": opt.state_dict(), "step": step, "epoch": epoch, "best_wer": best_wer,
+        payload = {"optimizer": opt.state_dict(), "step": step, "epoch": epoch, "epoch_batches": epoch_batches,
+                   "best_wer": best_wer,
                    "train_hours": prev_train_hours + (time.time() - t_start) / 3600}
         if ema is not None:
             payload["ema_state_dict"] = ema.state_dict(model)
@@ -403,7 +407,7 @@ def main(argv=None):
         m.dims.dropout = 0.0
         writer.submit(checkpoint_dict(m, {"step": step}), path)
 
-    def epoch_loader(ep: int, at_step: int):
+    def epoch_loader(ep: int, at_step: int, skip: int = 0):
         """An iterator over epoch ``ep``'s batches, with its own copy of the dataset.
 
         Creating the iterator starts its worker processes, so the next epoch's loader
@@ -415,6 +419,9 @@ def main(argv=None):
         ds.set_epoch(ep)
         sampler = DurationBatchSampler(ds.durations(), args.batch_seconds, args.max_batch,
                                        seed=args.seed + ep)
+        sampler.start = skip
+        if skip:
+            print(f"epoch {ep}: skipping its first {skip} batches (already trained on)", flush=True)
         return ds.aug, len(sampler), iter(DataLoader(ds, batch_sampler=sampler, **loader_kw))
 
     writer = AsyncCheckpointWriter()
@@ -428,12 +435,14 @@ def main(argv=None):
     prefetch_batches = 300 if args.workers > 0 else 0
     pending = None
     while not done:
-        new_aug, n_batches, loader = pending or epoch_loader(epoch, step)
+        new_aug, n_batches, loader = pending or epoch_loader(epoch, step, epoch_batches)
+        first_batch = epoch_batches
         pending = None
         if new_aug is not aug or step == 0:
             print(f"step {step}: augmentation {'on' if new_aug is not NO_AUGMENT else 'off'}", flush=True)
         aug = train_ds.aug = new_aug
         for i, batch in enumerate(timed_iter(loader, timing)):
+            epoch_batches = first_batch + i + 1
             if use_events:
                 ev_start = torch.cuda.Event(enable_timing=True)
                 ev_start.record()
@@ -542,6 +551,7 @@ def main(argv=None):
                 done = True
                 break
         epoch += 1
+        epoch_batches = 0
     export_best(os.path.join(args.out, "final.pt"))
     writer.wait()
     print(f"done: step {step}, best dev WER {best_wer:.4f}", flush=True)
