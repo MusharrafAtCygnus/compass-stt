@@ -82,6 +82,8 @@ def _resampler(a: int, b: int):
 
 
 def _resample(x: np.ndarray, a: int, b: int) -> np.ndarray:
+    if a == b or len(x) == 0:
+        return x
     with torch.no_grad():
         return _resampler(a, b)(torch.from_numpy(x)).numpy()
 
@@ -228,6 +230,23 @@ class SpeechDataset(Dataset):
             return x
         return load_audio(r["audio"])
 
+    def _safe_load(self, i: int):
+        """Load record ``i``; None (with one warning per file) if it is unreadable or shorter than 50 ms."""
+        r = self.records[i]
+        try:
+            x = self._load(r)
+        except Exception as e:  # truncated / corrupt file, e.g. after a power cut
+            x, why = None, f"{type(e).__name__}: {e}"
+        else:
+            why = None if len(x) >= SAMPLE_RATE // 20 else f"only {len(x)} samples"
+        if why is None:
+            return x
+        bad = self.__dict__.setdefault("_bad_files", set())
+        if r["audio"] not in bad:
+            bad.add(r["audio"])
+            print(f"warning: skipping {r['audio']}: {why}", flush=True)
+        return None
+
     def _text_tokens(self, idx: int) -> List[int]:
         t = self._text_cache.get(idx)
         if t is None:
@@ -257,8 +276,12 @@ class SpeechDataset(Dataset):
             pieces.append(np.zeros(int(lead * SAMPLE_RATE), np.float32))
             t += lead
         for j, i in enumerate(indices):
-            x = self._load(self.records[i])
+            x = self._safe_load(i)
+            if x is None:  # unreadable or empty file: skip it rather than kill the run
+                continue
             x = augment_waveform(x, aug, rng) if aug is not NO_AUGMENT else x
+            if len(x) == 0:
+                continue
             dur = len(x) / SAMPLE_RATE
             if t + dur > self.max_seconds and j > 0:
                 break
@@ -269,6 +292,12 @@ class SpeechDataset(Dataset):
             if j < len(indices) - 1 and t + gap < self.max_seconds:
                 pieces.append(np.zeros(int(gap * SAMPLE_RATE), np.float32))
                 t += gap
+        if not segments:  # every file of this item was bad: train on a no-speech clip instead
+            n = int(min(self.item_durations[item], 10.0) * rng.uniform(0.5, 1.0) * SAMPLE_RATE)
+            audio = colored_noise(max(n, SAMPLE_RATE), rng) * float(rng.uniform(0.001, 0.2))
+            sot = [tok.sot, tok.no_speech, tok.eot]
+            return self._finish(audio, prompt=[], sot_seq=sot[:2], target_body=[tok.eot], ctc=[], rng=rng,
+                                augment=False)
         audio = np.concatenate(pieces)[: int(self.max_seconds * SAMPLE_RATE)]
         if len(indices) > 1 and aug.noise_prob:  # same background over the whole clip
             sig = np.sqrt(np.mean(audio ** 2)) + 1e-8

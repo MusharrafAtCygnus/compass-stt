@@ -67,3 +67,18 @@ def test_device_features_match_cpu_path(tmp_path, tokenizer):
     for i, n in enumerate(cpu["mel_lengths"].tolist()):
         assert torch.allclose(mel[i, :, : n - 1], cpu["mel"][i, :, : n - 1], atol=1e-4)
         assert (mel[i, :, n:] == 0).all()
+
+
+def test_empty_or_corrupt_audio_is_skipped(tmp_path, tokenizer, capsys):
+    recs = read_manifest([_manifest(tmp_path, n=3)])
+    empty = tmp_path / "empty.wav"
+    sf.write(str(empty), np.zeros(0, np.float32), 16000)
+    broken = tmp_path / "broken.flac"
+    broken.write_bytes(b"not audio")
+    recs += [dict(recs[0], audio=str(empty)), dict(recs[0], audio=str(broken))]
+    aug = AugmentConfig(concat_prob=0.0, nospeech_prob=0.0, speed_prob=1.0, noise_prob=0.0)
+    ds = SpeechDataset(recs, tokenizer, aug, seed=0)
+    batch = collate([ds[i] for i in range(len(ds))])  # must not raise
+    assert batch["mel"].shape[0] == len(ds)
+    out = capsys.readouterr().out
+    assert "empty.wav" in out and "broken.flac" in out
