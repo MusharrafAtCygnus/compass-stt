@@ -274,6 +274,9 @@ def main(argv=None):
     p.add_argument("--amp", default="auto", choices=["auto", "off", "bf16", "fp16"])
     p.add_argument("--compile", action="store_true")
     p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--no-pin-memory", action="store_true",
+                   help="do not stage batches in pinned host memory (its cache grows with variable batch "
+                        "shapes; costs nothing when training waits on the disk anyway)")
     p.add_argument("--locality-block", type=int, default=0,
                    help="batch from blocks of this many consecutive manifest records (data on a hard disk: "
                         "near-sequential reads instead of random seeks); 0 = fully random")
@@ -383,7 +386,7 @@ def main(argv=None):
     train_ds = SpeechDataset(train_records, tokenizer, aug, n_mels=dims.n_mels, max_text_len=dims.n_text_ctx - 8,
                              seed=args.seed, return_audio=device_features, max_seconds=args.max_item_seconds)
     loader_kw = dict(collate_fn=collate, num_workers=args.workers,
-                     pin_memory=device.type == "cuda")
+                     pin_memory=device.type == "cuda" and not args.no_pin_memory)
     if args.workers > 0:
         loader_kw.update(persistent_workers=False, prefetch_factor=4, worker_init_fn=worker_init)
 
