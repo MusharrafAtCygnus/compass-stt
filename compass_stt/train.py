@@ -204,6 +204,24 @@ class AsyncCheckpointWriter:
     def __init__(self) -> None:
         self._thread: Optional[threading.Thread] = None
         self._error: Optional[BaseException] = None
+        # CPU copies are made into buffers kept from the previous save of the same layout: freshly
+        # allocated snapshots of a few hundred MB were not returned to the OS by the Windows heap,
+        # so every save left ~0.3 GB behind
+        self._buffers: dict = {}
+
+    def _snapshot(self, obj, key=()):
+        if torch.is_tensor(obj):
+            t = obj.detach()
+            buf = self._buffers.get(key)
+            if buf is None or buf.shape != t.shape or buf.dtype != t.dtype:
+                buf = self._buffers[key] = torch.empty(t.shape, dtype=t.dtype, device="cpu")
+            buf.copy_(t)
+            return buf
+        if isinstance(obj, dict):
+            return {k: self._snapshot(v, key + (k,)) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return type(obj)(self._snapshot(v, key + (i,)) for i, v in enumerate(obj))
+        return obj
 
     def _run(self, ckpt: dict, path: str) -> None:
         try:
@@ -212,8 +230,8 @@ class AsyncCheckpointWriter:
             self._error = e
 
     def submit(self, ckpt: dict, path: str) -> None:
-        self.wait()
-        snap = cpu_snapshot(ckpt)
+        self.wait()  # the previous write is done, so its buffers can be overwritten
+        snap = self._snapshot(ckpt, (path,))
         self._thread = threading.Thread(target=self._run, args=(snap, path), daemon=False)
         self._thread.start()
 
