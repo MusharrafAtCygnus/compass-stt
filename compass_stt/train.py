@@ -274,6 +274,9 @@ def main(argv=None):
     p.add_argument("--amp", default="auto", choices=["auto", "off", "bf16", "fp16"])
     p.add_argument("--compile", action="store_true")
     p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--locality-block", type=int, default=0,
+                   help="batch from blocks of this many consecutive manifest records (data on a hard disk: "
+                        "near-sequential reads instead of random seeks); 0 = fully random")
     p.add_argument("--device-features", default="auto", choices=["auto", "on", "off"],
                    help="compute log-Mel/SpecAugment on the training device (default: on when using CUDA)")
     p.add_argument("--threads", type=int, default=0)
@@ -418,7 +421,7 @@ def main(argv=None):
         ds.aug = aug_for(at_step)
         ds.set_epoch(ep)
         sampler = DurationBatchSampler(ds.durations(), args.batch_seconds, args.max_batch,
-                                       seed=args.seed + ep)
+                                       seed=args.seed + ep, block_size=args.locality_block)
         sampler.start = skip
         if skip:
             print(f"epoch {ep}: skipping its first {skip} batches (already trained on)", flush=True)

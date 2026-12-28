@@ -206,7 +206,9 @@ class SpeechDataset(Dataset):
             for k in np.nonzero(rng.random(n) < self.aug.concat_prob)[0]:
                 group, total = [int(k)], durs[int(k)] + 0.6
                 for _ in range(int(rng.integers(1, self.aug.max_concat))):
-                    j = int(rng.integers(0, n))
+                    # a nearby record: usually the same recording/session (natural context), and
+                    # close on disk, so stitched clips do not cost extra random seeks
+                    j = min(n - 1, int(k) + int(rng.integers(1, 64)))
                     if total + 1.5 + durs[j] > self.max_seconds:
                         break
                     group.append(j)
@@ -454,8 +456,13 @@ class DurationBatchSampler(Sampler[List[int]]):
     """Buckets utterances of similar length and caps each batch by total seconds."""
 
     def __init__(self, durations: Sequence[float], max_seconds: float, max_batch: int = 256,
-                 shuffle: bool = True, seed: int = 0, bucket_size: int = 2000):
+                 shuffle: bool = True, seed: int = 0, bucket_size: int = 2000, block_size: int = 0):
+        """``block_size`` > 0: locality mode for data on a hard disk. Items are taken in blocks of
+        ``block_size`` consecutive records (consecutive files on disk); each bucket of about
+        ``bucket_size`` items is a few random blocks, and its batches are yielded together, so
+        the loader reads near-sequential runs of files instead of seeking at random."""
         self.durations = list(durations)
+        self.block_size = int(block_size)
         self.max_seconds = max_seconds
         self.max_batch = max_batch
         self.shuffle = shuffle
@@ -467,8 +474,39 @@ class DurationBatchSampler(Sampler[List[int]]):
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
 
+    def _pack(self, chunk: List[int]) -> List[List[int]]:
+        batches: List[List[int]] = []
+        cur: List[int] = []
+        longest = 0.0
+        for i in sorted(chunk, key=lambda i: self.durations[i]):
+            d = self.durations[i]
+            if cur and (max(longest, d) * (len(cur) + 1) > self.max_seconds or len(cur) >= self.max_batch):
+                batches.append(cur)
+                cur, longest = [], 0.0
+            cur.append(i)
+            longest = max(longest, d)
+        if cur:
+            batches.append(cur)
+        return batches
+
+    def _block_batches(self, rng: random.Random) -> List[List[int]]:
+        n, b = len(self.durations), self.block_size
+        blocks = [list(range(s, min(s + b, n))) for s in range(0, n, b)]
+        if self.shuffle:
+            rng.shuffle(blocks)
+        per_bucket = max(1, self.bucket_size // b)
+        out: List[List[int]] = []
+        for c in range(0, len(blocks), per_bucket):
+            batches = self._pack([i for blk in blocks[c : c + per_bucket] for i in blk])
+            if self.shuffle:
+                rng.shuffle(batches)
+            out += [sorted(x) for x in batches]  # read each batch's files in disk order
+        return out
+
     def _batches(self) -> List[List[int]]:
         rng = random.Random(self.seed + self.epoch)
+        if self.block_size > 0:
+            return self._block_batches(rng)
         idx = list(range(len(self.durations)))
         if self.shuffle:
             rng.shuffle(idx)

@@ -82,3 +82,16 @@ def test_empty_or_corrupt_audio_is_skipped(tmp_path, tokenizer, capsys):
     assert batch["mel"].shape[0] == len(ds)
     out = capsys.readouterr().out
     assert "empty.wav" in out and "broken.flac" in out
+
+
+def test_locality_sampler_covers_everything_once_and_stays_local():
+    durs = list(np.random.default_rng(0).uniform(1, 15, 5000))
+    s = DurationBatchSampler(durs, 60, block_size=100, bucket_size=1000, seed=1)
+    batches = list(s)
+    flat = [i for b in batches for i in b]
+    assert sorted(flat) == list(range(5000))
+    assert all(sum(durs[i] for i in b) <= 60 or len(b) == 1 for b in batches)
+    blocks_per_batch = [len({i // 100 for i in b}) for b in batches]
+    assert max(blocks_per_batch) <= 10  # a bucket is 10 blocks
+    s.start = 7
+    assert list(s) == batches[7:] and len(s) == len(batches) - 7
