@@ -59,3 +59,42 @@ def test_long_form_vad_chunking_covers_every_burst(model):
         starts = [s["start"] for s in out["segments"]]
         assert starts == sorted(starts)
         assert all(0 <= s["start"] <= s["end"] <= 41.5 for s in out["segments"])
+
+
+class _BiasedLM(torch.nn.Module):
+    """A stand-in LM that puts almost all probability on one text token."""
+
+    def __init__(self, n_text, favourite):
+        super().__init__()
+        self.n_text, self.fav = n_text, favourite
+        self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+    def next_logprobs(self, prefixes):
+        lp = torch.full((prefixes.shape[0], self.n_text + 1), -30.0)
+        lp[:, self.fav] = 0.0
+        return lp
+
+
+def test_lm_fusion_steers_the_decoder(model, tokenizer):
+    mel = torch.randn(80, 200)
+    fav = 5
+    lm = _BiasedLM(tokenizer.n_text_tokens, fav)
+    for beam in (None, 3):
+        plain = decode(model, mel, DecodingOptions(without_timestamps=True, sample_len=8, beam_size=beam))
+        fused = decode(model, mel, DecodingOptions(without_timestamps=True, sample_len=8, beam_size=beam,
+                                                   lm=lm, lm_weight=5.0))
+        _check(fused, tokenizer)
+        assert fused.tokens and all(t == fav for t in fused.tokens)
+        assert plain.tokens != fused.tokens or all(t == fav for t in plain.tokens)
+
+
+def test_token_lm_roundtrip(tmp_path, tokenizer):
+    from compass_stt.lm import LMDims, TokenLM, load_lm, save_lm, tokenizer_id
+    lm = TokenLM(LMDims(n_vocab=tokenizer.n_text_tokens + 1, n_ctx=16, n_state=32, n_head=2, n_layer=1))
+    lp = lm.eval().next_logprobs(torch.tensor([[1, 2, tokenizer.eot], [3, 4, 5]]))
+    assert lp.shape == (2, tokenizer.n_text_tokens + 1)
+    assert torch.allclose(lp.exp().sum(-1), torch.ones(2), atol=1e-4)
+    p = str(tmp_path / "lm.pt")
+    save_lm(lm, p, tokenizer_id(tokenizer))
+    lm2 = load_lm(p, "cpu", tokenizer)
+    assert torch.allclose(lm2.next_logprobs(torch.tensor([[3, 4, 5]])), lp[1:], atol=1e-5)

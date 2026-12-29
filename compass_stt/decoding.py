@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import zlib
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -28,6 +28,9 @@ class DecodingOptions:
     patience: Optional[float] = None
     length_penalty: Optional[float] = None  # None = average log-prob; else GNMT alpha
     ctc_weight: float = 0.0  # >0: rescore final hypotheses with the CTC head
+    lm: Optional[Any] = None  # a compass_stt.lm.TokenLM for shallow fusion
+    lm_weight: float = 0.0  # >0 with ``lm``: add lm_weight * log p_lm to every step's scores
+    lm_bonus: float = 0.0  # per-token reward with fusion (offsets the LM's preference for short output)
     prompt: Optional[Union[str, List[int]]] = None  # previous-context text
     prefix: Optional[Union[str, List[int]]] = None  # forced start of the transcript
     suppress_tokens: Optional[Union[str, Sequence[int]]] = "-1"
@@ -323,6 +326,18 @@ class _Decoder:
             ))
         return results
 
+    def _fuse(self, logprobs: Tensor, tokens: Tensor, sample_begin: int) -> Tensor:
+        """Shallow fusion: add the LM's next-token log-probs (text tokens and end-of-text)."""
+        o, tok = self.options, self.tokenizer
+        if o.lm is None or o.lm_weight <= 0:
+            return logprobs
+        n_text = tok.n_text_tokens
+        lm_lp = o.lm.next_logprobs(tokens[:, sample_begin:]).to(logprobs.device)
+        out = logprobs.clone()
+        out[:, :n_text] += o.lm_weight * lm_lp[:, :n_text] + o.lm_bonus
+        out[:, tok.eot] += o.lm_weight * lm_lp[:, n_text]
+        return out
+
     # -- greedy / sampling -------------------------------------------------
     def _step(self, tokens: Tensor, xa: Tensor, xa_mask: Optional[Tensor], cache: dict, first: bool) -> Tensor:
         inp = tokens if first else tokens[:, -1:]
@@ -343,11 +358,11 @@ class _Decoder:
             logits = logits[:, -1].clone()
             for f in filters:
                 f.apply(logits, tokens)
-            logprobs = F.log_softmax(logits.float(), dim=-1)
+            logprobs = self._fuse(F.log_softmax(logits.float(), dim=-1), tokens, sample_begin)
             if o.temperature == 0:
-                nxt = logits.argmax(dim=-1)
+                nxt = logprobs.argmax(dim=-1)  # = logits.argmax without fusion
             else:
-                nxt = torch.distributions.Categorical(logits=logits / o.temperature).sample()
+                nxt = torch.distributions.Categorical(logits=logprobs / o.temperature).sample()
             cur = logprobs.gather(1, nxt[:, None]).squeeze(1)
             sum_lp = sum_lp + torch.where(done, torch.zeros_like(cur), cur)
             nxt = torch.where(done, torch.full_like(nxt, tok.eot), nxt)
@@ -384,7 +399,7 @@ class _Decoder:
             logits = logits[:, -1].clone()
             for f in filters:
                 f.apply(logits, tokens)
-            logprobs = F.log_softmax(logits.float(), dim=-1)
+            logprobs = self._fuse(F.log_softmax(logits.float(), dim=-1), tokens, sample_begin)
             V = logprobs.shape[-1]
             scores = (sum_lp[:, None] + logprobs).view(n_audio, beam * V)
             top_s, top_i = scores.topk(min(2 * beam + 1, beam * V), dim=-1)
