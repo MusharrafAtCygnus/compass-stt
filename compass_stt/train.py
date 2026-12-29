@@ -258,6 +258,9 @@ def main(argv=None):
     p.add_argument("--n-mels", type=int, default=80)
     p.add_argument("--init", default=None, help="initialise weights from a checkpoint (fine-tuning)")
     p.add_argument("--resume", action="store_true", help="resume from OUT/last.pt if present")
+    p.add_argument("--fresh-epoch", action="store_true",
+                   help="with --resume: start a new epoch instead of continuing the saved position (use after "
+                        "changing the training data of a run whose checkpoint predates data signatures)")
     # optimisation
     p.add_argument("--max-steps", type=int, default=50000)
     p.add_argument("--time-budget", type=float, default=0,
@@ -331,6 +334,7 @@ def main(argv=None):
         torch.backends.cudnn.allow_tf32 = True
 
     train_records = read_manifest(args.train)
+    data_signature = f"{len(train_records)} utts, {sum(float(r.get('duration', 0)) for r in train_records):.0f} s"
     dev_records = read_manifest(args.dev) if args.dev else []
     random.Random(0).shuffle(dev_records)
     print(f"train utterances: {len(train_records)}  "
@@ -383,8 +387,14 @@ def main(argv=None):
         prev_train_hours = float(resume_ckpt.get("train_hours", 0.0))
         opt.load_state_dict(resume_ckpt["optimizer"])
         step, epoch = resume_ckpt["step"], resume_ckpt["epoch"]
-        # continue the epoch where it stopped instead of replaying its first batches
+        # continue the epoch where it stopped instead of replaying its first batches; if the training
+        # data changed (other manifests or mix), the old position means nothing: start a fresh epoch
         epoch_batches = int(resume_ckpt.get("epoch_batches", 0))
+        old_sig = resume_ckpt.get("data_signature")
+        if args.fresh_epoch or (old_sig is not None and old_sig != data_signature):
+            print(f"training data changed ({old_sig} -> {data_signature}): starting epoch {epoch + 1} fresh",
+                  flush=True)
+            epoch, epoch_batches = epoch + 1, 0
         best_wer = resume_ckpt.get("best_wer", best_wer)
         if ema is not None and "ema_state_dict" in resume_ckpt:
             ema.shadow = {k: v.float().to(device) for k, v in resume_ckpt["ema_state_dict"].items()
@@ -417,6 +427,7 @@ def main(argv=None):
 
     def save(path, extra=None):
         payload = {"optimizer": opt.state_dict(), "step": step, "epoch": epoch, "epoch_batches": epoch_batches,
+                   "data_signature": data_signature,
                    "best_wer": best_wer,
                    "train_hours": prev_train_hours + (time.time() - t_start) / 3600}
         if ema is not None:
