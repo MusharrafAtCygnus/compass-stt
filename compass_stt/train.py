@@ -183,19 +183,22 @@ def timed_iter(it, timing: dict):
         yield item
 
 
-def echo_iter(it, timing: dict, max_echo: int = 1):
-    """Yield ``(batch, fresh)`` pairs from ``it``, re-using a batch while the next one is not ready.
+def echo_iter(it, timing: dict, max_echo: int = 1, pool: int = 8):
+    """Yield ``(batch, fresh)`` pairs from ``it``, re-using recent batches while new ones are not ready.
 
-    Data echoing (Choi et al., 2019): when the input pipeline is slower than the GPU, a batch is
-    trained on again (up to ``max_echo`` times in all) instead of leaving the GPU idle; SpecAugment
-    runs on the training device, so every repeat sees fresh masks. A batch is only repeated while
-    nothing new is waiting, so the rate at which new data arrives is unchanged. ``fresh`` is False
-    for repeats. Time spent blocked on new data is added to ``timing['wait']``.
+    Data echoing (Choi et al., 2019): when the input pipeline is slower than the GPU, recent
+    batches are trained on again (each up to ``max_echo`` times in all) instead of leaving the GPU
+    idle; SpecAugment runs on the training device, so every repeat sees fresh masks. Batches from
+    parallel loader workers arrive in bursts, so repeats come from a pool of the last ``pool``
+    batches (least-used first), not only the latest one. A batch is only repeated while nothing
+    new is waiting, so the rate at which new data arrives is unchanged. ``fresh`` is False for
+    repeats. Time spent blocked on new data is added to ``timing['wait']``.
     """
     if max_echo <= 1:
         for item in timed_iter(it, timing):
             yield item, True
         return
+    import collections
     import queue
 
     q: "queue.Queue" = queue.Queue(maxsize=2)
@@ -210,35 +213,31 @@ def echo_iter(it, timing: dict, max_echo: int = 1):
         q.put(end)
 
     threading.Thread(target=fill, name="echo-loader", daemon=True).start()
+    recent: "collections.deque" = collections.deque(maxlen=max(1, pool))  # [batch, uses]
 
-    def unwrap(item):
+    def take(item):
         if isinstance(item, BaseException):
             raise item
         return item
 
-    t = time.perf_counter()
-    cur = unwrap(q.get())
-    timing["wait"] = timing.get("wait", 0.0) + time.perf_counter() - t
-    if cur is end:
-        return
-    uses = 1
-    yield cur, True
     while True:
         try:
             nxt = q.get_nowait()
         except queue.Empty:
-            if uses < max_echo:
-                uses += 1
-                yield cur, False
+            spare = [e for e in recent if e[1] < max_echo]
+            if spare:
+                e = min(spare, key=lambda e: e[1])
+                e[1] += 1
+                yield e[0], False
                 continue
             t = time.perf_counter()
             nxt = q.get()
             timing["wait"] = timing.get("wait", 0.0) + time.perf_counter() - t
-        nxt = unwrap(nxt)
+        nxt = take(nxt)
         if nxt is end:
             return
-        cur, uses = nxt, 1
-        yield cur, True
+        recent.append([nxt, 1])
+        yield nxt, True
 
 
 def cpu_snapshot(obj):
