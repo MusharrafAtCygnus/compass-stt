@@ -96,6 +96,9 @@ class ServerConfig:
     stream_threads: int = 4
     stream_idle_s: float = 30.0
     max_stream_s: float = 14400.0
+    lm_path: str = ""  # optional fusion LM (compass_stt.lm)
+    lm_weight: Optional[float] = None
+    lm_bonus: Optional[float] = None
 
     @classmethod
     def from_env(cls) -> "ServerConfig":
@@ -115,6 +118,9 @@ class ServerConfig:
             stream_threads=max(1, _env_int("COMPASS_STREAM_THREADS", 4)),
             stream_idle_s=_env_float("COMPASS_STREAM_IDLE_S", 30.0),
             max_stream_s=_env_float("COMPASS_MAX_STREAM_S", 14400.0),
+            lm_path=os.environ.get("COMPASS_LM", ""),
+            lm_weight=float(os.environ["COMPASS_LM_WEIGHT"]) if os.environ.get("COMPASS_LM_WEIGHT") else None,
+            lm_bonus=float(os.environ["COMPASS_LM_BONUS"]) if os.environ.get("COMPASS_LM_BONUS") else None,
         )
 
 
@@ -539,6 +545,10 @@ def _load_model(cfg: ServerConfig):
     t = time.time()
     device = cfg.device or ("cpu" if cfg.quantize else None)
     model = load_model(cfg.model_path, device, quantize=cfg.quantize)
+    if cfg.lm_path:
+        from .lm import DEFAULT_LM_BONUS, DEFAULT_LM_WEIGHT, attach_lm
+        attach_lm(model, cfg.lm_path, DEFAULT_LM_WEIGHT if cfg.lm_weight is None else cfg.lm_weight,
+                  DEFAULT_LM_BONUS if cfg.lm_bonus is None else cfg.lm_bonus)
     log.info(json.dumps({"event": "model_loaded", "path": cfg.model_path, "device": str(model.device), "quantize": cfg.quantize,
                          "params_m": round(model.num_parameters() / 1e6, 2), "seconds": round(time.time() - t, 2)}))
     return model
@@ -602,7 +612,10 @@ def main(argv=None) -> None:
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--workers", type=int, default=1, help="processes, each with its own model copy")
     p.add_argument("--log-level", default=os.environ.get("COMPASS_LOG_LEVEL", "INFO"))
+    p.add_argument("--lm", default=None, help="fusion language model (default: $COMPASS_LM)")
     args = p.parse_args(argv)
+    if args.lm:
+        os.environ["COMPASS_LM"] = args.lm
     if args.model:
         os.environ["COMPASS_MODEL"] = args.model
     if args.device:

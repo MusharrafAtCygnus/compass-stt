@@ -279,6 +279,9 @@ def cli(argv=None):
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--temperature-increment-on-fallback", type=float, default=0.2)
     p.add_argument("--ctc-weight", type=float, default=0.0, help="joint CTC rescoring weight (0..1)")
+    p.add_argument("--lm", default=None, help="language model (.pt from compass_stt.lm) for shallow fusion")
+    p.add_argument("--lm-weight", type=float, default=None, help="fusion weight (default: the tuned value)")
+    p.add_argument("--lm-bonus", type=float, default=None, help="per-token bonus with fusion (default: tuned)")
     p.add_argument("--initial-prompt", default=None)
     p.add_argument("--no-condition-on-previous-text", action="store_true")
     p.add_argument("--without-timestamps", action="store_true")
@@ -291,6 +294,10 @@ def cli(argv=None):
     if args.threads:
         torch.set_num_threads(args.threads)
     model = load_model(args.model, args.device)
+    if args.lm:
+        from .lm import DEFAULT_LM_BONUS, DEFAULT_LM_WEIGHT, attach_lm
+        attach_lm(model, args.lm, DEFAULT_LM_WEIGHT if args.lm_weight is None else args.lm_weight,
+                  DEFAULT_LM_BONUS if args.lm_bonus is None else args.lm_bonus)
     if args.temperature_increment_on_fallback:
         temps = tuple(np.arange(args.temperature, 1.0 + 1e-6, args.temperature_increment_on_fallback))
     else:

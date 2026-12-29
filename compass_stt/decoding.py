@@ -28,7 +28,8 @@ class DecodingOptions:
     patience: Optional[float] = None
     length_penalty: Optional[float] = None  # None = average log-prob; else GNMT alpha
     ctc_weight: float = 0.0  # >0: rescore final hypotheses with the CTC head
-    lm: Optional[Any] = None  # a compass_stt.lm.TokenLM for shallow fusion
+    lm: Optional[Any] = None  # a compass_stt.lm.TokenLM for shallow fusion (default: the model's attached LM)
+    use_model_lm: bool = True  # False: ignore an LM attached with compass_stt.lm.attach_lm
     lm_weight: float = 0.0  # >0 with ``lm``: add lm_weight * log p_lm to every step's scores
     lm_bonus: float = 0.0  # per-token reward with fusion (offsets the LM's preference for short output)
     prompt: Optional[Union[str, List[int]]] = None  # previous-context text
@@ -329,13 +330,16 @@ class _Decoder:
     def _fuse(self, logprobs: Tensor, tokens: Tensor, sample_begin: int) -> Tensor:
         """Shallow fusion: add the LM's next-token log-probs (text tokens and end-of-text)."""
         o, tok = self.options, self.tokenizer
-        if o.lm is None or o.lm_weight <= 0:
+        lm, weight, bonus = o.lm, o.lm_weight, o.lm_bonus
+        if lm is None and o.use_model_lm and getattr(self.model, "lm", None) is not None:
+            lm, weight, bonus = self.model.lm, self.model.lm_weight, self.model.lm_bonus
+        if lm is None or weight <= 0:
             return logprobs
         n_text = tok.n_text_tokens
-        lm_lp = o.lm.next_logprobs(tokens[:, sample_begin:]).to(logprobs.device)
+        lm_lp = lm.next_logprobs(tokens[:, sample_begin:]).to(logprobs.device)
         out = logprobs.clone()
-        out[:, :n_text] += o.lm_weight * lm_lp[:, :n_text] + o.lm_bonus
-        out[:, tok.eot] += o.lm_weight * lm_lp[:, n_text]
+        out[:, :n_text] += weight * lm_lp[:, :n_text] + bonus
+        out[:, tok.eot] += weight * lm_lp[:, n_text]
         return out
 
     # -- greedy / sampling -------------------------------------------------

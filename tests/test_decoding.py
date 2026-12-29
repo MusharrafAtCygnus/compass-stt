@@ -98,3 +98,18 @@ def test_token_lm_roundtrip(tmp_path, tokenizer):
     save_lm(lm, p, tokenizer_id(tokenizer))
     lm2 = load_lm(p, "cpu", tokenizer)
     assert torch.allclose(lm2.next_logprobs(torch.tensor([[3, 4, 5]])), lp[1:], atol=1e-5)
+
+
+def test_attached_lm_is_used_by_default_and_can_be_bypassed(model, tokenizer):
+    from compass_stt.lm import attach_lm
+    import copy
+    m = copy.deepcopy(model)
+    m.tokenizer = model.tokenizer
+    fav = 7
+    attach_lm(m, _BiasedLM(tokenizer.n_text_tokens, fav), weight=5.0, bonus=0.0)
+    mel = torch.randn(80, 200)
+    fused = decode(m, mel, DecodingOptions(without_timestamps=True, sample_len=6))
+    assert fused.tokens and all(t == fav for t in fused.tokens)
+    plain = decode(m, mel, DecodingOptions(without_timestamps=True, sample_len=6, use_model_lm=False))
+    ref = decode(model, mel, DecodingOptions(without_timestamps=True, sample_len=6))
+    assert plain.tokens == ref.tokens

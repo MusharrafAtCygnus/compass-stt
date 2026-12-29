@@ -126,6 +126,21 @@ def load_lm(path: str, device=None, tokenizer=None) -> TokenLM:
     return lm.to(device or ("cuda" if torch.cuda.is_available() else "cpu")).eval()
 
 
+# weights tuned on a 400-clip dev mix (audiobooks, meetings, parliament, talks) with beam 8 and
+# CTC rescoring 0.3: dev WER 15.26% -> 13.96%
+DEFAULT_LM_WEIGHT = 0.2
+DEFAULT_LM_BONUS = 1.5
+
+
+def attach_lm(model, lm, weight: float = DEFAULT_LM_WEIGHT, bonus: float = DEFAULT_LM_BONUS):
+    """Fuse ``lm`` (a TokenLM or a path) into every decode of ``model``: transcribe, streaming,
+    the server and evaluation all pick it up. Returns the model."""
+    if isinstance(lm, str):
+        lm = load_lm(lm, model.device, model.tokenizer)
+    model.lm, model.lm_weight, model.lm_bonus = lm.to(model.device).eval(), float(weight), float(bonus)
+    return model
+
+
 def tokenizer_id(tokenizer) -> str:
     """A fingerprint of a tokenizer's text pieces."""
     import hashlib
