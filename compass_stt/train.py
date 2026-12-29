@@ -183,6 +183,64 @@ def timed_iter(it, timing: dict):
         yield item
 
 
+def echo_iter(it, timing: dict, max_echo: int = 1):
+    """Yield ``(batch, fresh)`` pairs from ``it``, re-using a batch while the next one is not ready.
+
+    Data echoing (Choi et al., 2019): when the input pipeline is slower than the GPU, a batch is
+    trained on again (up to ``max_echo`` times in all) instead of leaving the GPU idle; SpecAugment
+    runs on the training device, so every repeat sees fresh masks. A batch is only repeated while
+    nothing new is waiting, so the rate at which new data arrives is unchanged. ``fresh`` is False
+    for repeats. Time spent blocked on new data is added to ``timing['wait']``.
+    """
+    if max_echo <= 1:
+        for item in timed_iter(it, timing):
+            yield item, True
+        return
+    import queue
+
+    q: "queue.Queue" = queue.Queue(maxsize=2)
+    end = object()
+
+    def fill():
+        try:
+            for item in it:
+                q.put(item)
+        except BaseException as e:  # surface loader errors in the training thread
+            q.put(e)
+        q.put(end)
+
+    threading.Thread(target=fill, name="echo-loader", daemon=True).start()
+
+    def unwrap(item):
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    t = time.perf_counter()
+    cur = unwrap(q.get())
+    timing["wait"] = timing.get("wait", 0.0) + time.perf_counter() - t
+    if cur is end:
+        return
+    uses = 1
+    yield cur, True
+    while True:
+        try:
+            nxt = q.get_nowait()
+        except queue.Empty:
+            if uses < max_echo:
+                uses += 1
+                yield cur, False
+                continue
+            t = time.perf_counter()
+            nxt = q.get()
+            timing["wait"] = timing.get("wait", 0.0) + time.perf_counter() - t
+        nxt = unwrap(nxt)
+        if nxt is end:
+            return
+        cur, uses = nxt, 1
+        yield cur, True
+
+
 def cpu_snapshot(obj):
     """Deep copy of every tensor in a (nested) checkpoint payload onto the CPU."""
     if torch.is_tensor(obj):
@@ -273,6 +331,10 @@ def main(argv=None):
     p.add_argument("--max-item-seconds", type=float, default=29.5,
                    help="cap on the length of (stitched) training clips; lower it to save memory")
     p.add_argument("--accum", type=int, default=1)
+    p.add_argument("--max-echo", type=int, default=1,
+                   help="data echoing: train on a batch up to this many times (fresh SpecAugment masks each "
+                        "time) while the next batch is still loading; 1 = off. Helps when data loading, "
+                        "not the GPU, limits speed (high data_wait_frac)")
     p.add_argument("--lr", type=float, default=1.5e-3)
     p.add_argument("--min-lr", type=float, default=2e-5)
     p.add_argument("--warmup", type=int, default=1500)
@@ -423,7 +485,7 @@ def main(argv=None):
     log_path = os.path.join(args.out, "log.jsonl")
     t_start = time.time()
     t_last = time.time()
-    agg = {"loss": 0.0, "ce": 0.0, "ctc": 0.0, "acc": 0.0, "n": 0, "audio_s": 0.0}
+    agg = {"loss": 0.0, "ce": 0.0, "ctc": 0.0, "acc": 0.0, "n": 0, "audio_s": 0.0, "echoes": 0}
 
     def save(path, extra=None):
         payload = {"optimizer": opt.state_dict(), "step": step, "epoch": epoch, "epoch_batches": epoch_batches,
@@ -477,7 +539,10 @@ def main(argv=None):
         if new_aug is not aug or step == 0:
             print(f"step {step}: augmentation {'on' if new_aug is not NO_AUGMENT else 'off'}", flush=True)
         aug = train_ds.aug = new_aug
-        for i, batch in enumerate(timed_iter(loader, timing)):
+        i, micro = -1, 0
+        for batch, fresh in echo_iter(loader, timing, args.max_echo):
+            if fresh:
+                i += 1
             epoch_batches = first_batch + i + 1
             if use_events:
                 ev_start = torch.cuda.Event(enable_timing=True)
@@ -512,8 +577,12 @@ def main(argv=None):
             agg["ctc"] += ctc.float()
             agg["acc"] += acc.float()
             agg["n"] += 1
-            agg["audio_s"] += float(batch["mel_lengths"].sum()) / 100.0
-            if (i + 1) % args.accum != 0:
+            if fresh:  # audio_x_realtime stays the rate of new audio
+                agg["audio_s"] += float(batch["mel_lengths"].sum()) / 100.0
+            else:
+                agg["echoes"] += 1
+            micro += 1
+            if micro % args.accum != 0:
                 continue
             scaler.unscale_(opt)
             gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
@@ -538,6 +607,8 @@ def main(argv=None):
                        "audio_x_realtime": agg["audio_s"] / max(dt, 1e-6),
                        "elapsed_h": (time.time() - t_start) / 3600, "rss_gb": _rss_gb()}
                 rec["data_wait_frac"] = round(timing.pop("wait", 0.0) / max(dt, 1e-6), 3)
+                if args.max_echo > 1:
+                    rec["echo_frac"] = round(agg["echoes"] / n, 3)
                 if step_events:
                     step_events[-1][1].synchronize()
                     gpu_s = sum(a.elapsed_time(b) for a, b in step_events) / 1000.0
