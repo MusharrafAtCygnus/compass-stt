@@ -137,7 +137,10 @@ def attach_lm(model, lm, weight: float = DEFAULT_LM_WEIGHT, bonus: float = DEFAU
     the server and evaluation all pick it up. Returns the model."""
     if isinstance(lm, str):
         lm = load_lm(lm, model.device, model.tokenizer)
-    model.lm, model.lm_weight, model.lm_bonus = lm.to(model.device).eval(), float(weight), float(bonus)
+    # stored outside the module tree: the LM must not become part of the speech model's
+    # state_dict (checkpoints, weight averaging) or move/train with it
+    model.__dict__["lm"] = lm.to(model.device).eval()
+    model.lm_weight, model.lm_bonus = float(weight), float(bonus)
     return model
 
 

@@ -106,7 +106,9 @@ def test_attached_lm_is_used_by_default_and_can_be_bypassed(model, tokenizer):
     m = copy.deepcopy(model)
     m.tokenizer = model.tokenizer
     fav = 7
+    keys = set(m.state_dict())
     attach_lm(m, _BiasedLM(tokenizer.n_text_tokens, fav), weight=5.0, bonus=0.0)
+    assert set(m.state_dict()) == keys  # the LM is not part of the speech model's weights
     mel = torch.randn(80, 200)
     fused = decode(m, mel, DecodingOptions(without_timestamps=True, sample_len=6))
     assert fused.tokens and all(t == fav for t in fused.tokens)
