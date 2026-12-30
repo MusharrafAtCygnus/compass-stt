@@ -53,12 +53,14 @@ def select(spec: dict) -> List[dict]:
 # --------------------------------------------------------------------------- engines
 class CompassEngine:
     def __init__(self, path: str, device: str = "cuda", beam_size: int = 5, ctc_weight: float = 0.0,
-                 lm: Optional[str] = None, lm_weight: Optional[float] = None, lm_bonus: Optional[float] = None):
+                 lm: Optional[str] = None, lm_weight: Optional[float] = None, lm_bonus: Optional[float] = None,
+                 drop_logprob: Optional[float] = None):
         from . import load_model
 
         self.model = load_model(path, device)
         self.beam = beam_size
         self.ctc_weight = ctc_weight
+        self.drop_logprob = drop_logprob
         if lm:
             from .lm import DEFAULT_LM_BONUS, DEFAULT_LM_WEIGHT, attach_lm
             attach_lm(self.model, lm, DEFAULT_LM_WEIGHT if lm_weight is None else lm_weight,
@@ -78,7 +80,7 @@ class CompassEngine:
 
         with torch.inference_mode():
             return transcribe(self.model, path, verbose=False, beam_size=self.beam, without_timestamps=False,
-                              ctc_weight=self.ctc_weight,
+                              ctc_weight=self.ctc_weight, drop_logprob_threshold=self.drop_logprob,
                               fp16=str(self.model.device).startswith("cuda"))["text"]
 
 
@@ -220,6 +222,8 @@ def main(argv=None) -> None:
     p.add_argument("--lm", default=None, help="Compass fusion language model (compass_stt.lm)")
     p.add_argument("--lm-weight", type=float, default=None)
     p.add_argument("--lm-bonus", type=float, default=None)
+    p.add_argument("--drop-logprob", type=float, default=None,
+                   help="long-form: drop utterances Compass stays this unsure of (avg log-prob)")
     p.add_argument("--device", default="cuda")
     p.add_argument("--only", nargs="*", default=None, help="run only these set names")
     a = p.parse_args(argv)
@@ -233,7 +237,8 @@ def main(argv=None) -> None:
         label, path = spec.split("=", 1)
         labels.append(label)
         run_model(label, lambda path=path: CompassEngine(path, a.device, a.compass_beam_size or a.beam_size,
-                                                         a.ctc_weight, a.lm, a.lm_weight, a.lm_bonus), sets, a.out)
+                                                         a.ctc_weight, a.lm, a.lm_weight, a.lm_bonus,
+                                                         a.drop_logprob), sets, a.out)
     for name in a.whisper:
         label = "whisper-" + name
         labels.append(label)
