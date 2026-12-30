@@ -293,6 +293,7 @@ class _Decoder:
             seqs, logps, no_speech = self._sample(tokens, xa, xa_mask, filters, n_audio, n_group, sot_index)
 
         results = []
+        chosen = []
         ctc_lp = F.log_softmax(ctc_logits, dim=-1).cpu() if (ctc_logits is not None and o.ctc_weight > 0) else None
         for i in range(n_audio):
             cands = seqs[i]  # list of (token list after sample_begin, sum logprob)
@@ -313,6 +314,7 @@ class _Decoder:
                 if score > best_score:
                     best_score, best = score, (toks, lp, length)
             toks, lp, length = best
+            chosen.append(toks)
             text = tok.decode(toks).strip()
             results.append(DecodingResult(
                 audio_features=None,
@@ -325,7 +327,46 @@ class _Decoder:
                 temperature=o.temperature,
                 compression_ratio=compression_ratio(text),
             ))
+        if self._fusion_active():
+            # with LM fusion the beam scores include LM log-probs and the per-token bonus, so they
+            # are no longer the model's confidence: report the speech model's own average
+            # log-prob of the chosen tokens instead (fallback/no-speech thresholds rely on it)
+            for r, lp_avg in zip(results, self._acoustic_avg_logprob(initial, chosen, xa, xa_mask, n_group)):
+                r.avg_logprob = lp_avg
         return results
+
+    def _fusion_active(self) -> bool:
+        o = self.options
+        if o.lm is not None:
+            return o.lm_weight > 0
+        return o.use_model_lm and getattr(self.model, "lm", None) is not None and self.model.lm_weight > 0
+
+    @torch.no_grad()
+    def _acoustic_avg_logprob(self, initial: List[int], chosen: List[List[int]], xa: Tensor,
+                              xa_mask: Optional[Tensor], n_group: int) -> List[float]:
+        """Teacher-forced average log-prob (text tokens + end-of-text) under the speech model alone."""
+        eot = self.tokenizer.eot
+        seqs = [list(initial) + list(t) + [eot] for t in chosen]
+        seqs = [q[: self.n_ctx] for q in seqs]
+        T = max(len(q) for q in seqs)
+        inp = torch.full((len(seqs), T), eot, dtype=torch.long, device=xa.device)
+        for b, q in enumerate(seqs):
+            inp[b, : len(q)] = torch.tensor(q, device=xa.device)
+        rows = torch.arange(len(seqs), device=xa.device) * n_group
+        xa_i = xa.index_select(0, rows)
+        mask_i = xa_mask.index_select(0, rows) if xa_mask is not None else None
+        lp = F.log_softmax(self.model.logits(inp[:, :-1], xa_i, mask_i).float(), dim=-1)
+        out = []
+        start = len(initial)
+        for b, q in enumerate(seqs):
+            n = len(q) - start
+            if n <= 0:
+                out.append(float("nan"))
+                continue
+            tgt = torch.tensor(q[start:], device=xa.device)
+            pos = torch.arange(start - 1, len(q) - 1, device=xa.device)
+            out.append(float(lp[b, pos, tgt].mean()))
+        return out
 
     def _fuse(self, logprobs: Tensor, tokens: Tensor, sample_begin: int) -> Tensor:
         """Shallow fusion: add the LM's next-token log-probs (text tokens and end-of-text)."""

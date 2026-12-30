@@ -115,3 +115,15 @@ def test_attached_lm_is_used_by_default_and_can_be_bypassed(model, tokenizer):
     plain = decode(m, mel, DecodingOptions(without_timestamps=True, sample_len=6, use_model_lm=False))
     ref = decode(model, mel, DecodingOptions(without_timestamps=True, sample_len=6))
     assert plain.tokens == ref.tokens
+
+
+def test_fused_decoding_reports_the_speech_models_own_confidence(model, tokenizer):
+    mel = torch.randn(80, 200)
+    lm = _BiasedLM(tokenizer.n_text_tokens, 5)
+    fused = decode(model, mel, DecodingOptions(without_timestamps=True, sample_len=6, lm=lm, lm_weight=1.0,
+                                               lm_bonus=3.0))
+    # the fused beam score per token is about +3 (bonus) here; the reported confidence must not be
+    assert fused.avg_logprob < 0
+    plain = decode(model, mel, DecodingOptions(without_timestamps=True, sample_len=6))
+    if fused.tokens == plain.tokens:
+        assert abs(fused.avg_logprob - plain.avg_logprob) < 0.05
