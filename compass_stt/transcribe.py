@@ -64,6 +64,7 @@ def transcribe(
     best_of: Optional[int] = 5,
     length_penalty: Optional[float] = None,
     ctc_weight: float = 0.0,
+    drop_logprob_threshold: Optional[float] = None,
     language: Optional[str] = "en",
     without_timestamps: bool = False,
     fp16: bool = False,
@@ -88,7 +89,8 @@ def transcribe(
         result = _transcribe_vad(model, audio, temperature=temperature, beam_size=beam_size,
                                  initial_prompt=initial_prompt, no_speech_threshold=no_speech_threshold,
                                  logprob_threshold=logprob_threshold,
-                                 compression_ratio_threshold=compression_ratio_threshold, verbose=verbose)
+                                 compression_ratio_threshold=compression_ratio_threshold, verbose=verbose,
+                                 ctc_weight=ctc_weight, min_avg_logprob=drop_logprob_threshold)
         if result["segments"] or chunking == "vad":
             return result
         # no speech found by the VAD (e.g. a very quiet recording): fall back to the window decoder
@@ -198,7 +200,7 @@ def transcribe(
 
 
 def _transcribe_vad(model, audio, *, temperature, beam_size, initial_prompt, no_speech_threshold, logprob_threshold,
-                    compression_ratio_threshold, verbose) -> dict:
+                    compression_ratio_threshold, verbose, ctc_weight=0.0, min_avg_logprob=None) -> dict:
     from .streaming import StreamingTranscriber
 
     x = audio.detach().cpu().numpy() if isinstance(audio, torch.Tensor) else np.asarray(audio)
@@ -211,7 +213,8 @@ def _transcribe_vad(model, audio, *, temperature, beam_size, initial_prompt, no_
                               temperatures=temps, prompt=initial_prompt,
                               no_speech_threshold=no_speech_threshold if no_speech_threshold is not None else 1.1,
                               logprob_threshold=logprob_threshold if logprob_threshold is not None else -1e9,
-                              compression_ratio_threshold=compression_ratio_threshold or 1e9)
+                              compression_ratio_threshold=compression_ratio_threshold or 1e9,
+                              ctc_weight=ctc_weight, min_avg_logprob=min_avg_logprob)
     segments = []
     for e in st.feed(x) + st.flush():
         if e["type"] != "final":

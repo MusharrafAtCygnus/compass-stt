@@ -55,6 +55,10 @@ class StreamingConfig:
     no_speech_threshold: float = 0.6
     logprob_threshold: float = -1.0
     compression_ratio_threshold: float = 2.4
+    ctc_weight: float = 0.0  # CTC rescoring of the beam (0.3 is the tuned value for file transcription)
+    # drop final utterances whose average log-prob (speech model alone) stays below this after the
+    # temperature fallback: speech in another language or noise the model can only guess at
+    min_avg_logprob: Optional[float] = None
     prompt: Optional[str] = None  # domain words / names, e.g. "Cygnus Pay, IBAN, OTP"
     condition_on_previous: bool = False
 
@@ -228,7 +232,8 @@ class StreamingTranscriber:
         prompt_text = " ".join(p for p in (cfg.prompt, self._previous_text if cfg.condition_on_previous else "")
                                if p).strip()
         prompt = self.model.tokenizer.encode(" " + prompt_text)[-200:] if prompt_text else None
-        base = DecodingOptions(language="en", without_timestamps=True, fp16=self.fp16, prompt=prompt)
+        base = DecodingOptions(language="en", without_timestamps=True, fp16=self.fp16, prompt=prompt,
+                               ctc_weight=cfg.ctc_weight)
         with torch.inference_mode():
             if partial:
                 r = decode(self.model, mel, replace(base, beam_size=None))
@@ -244,6 +249,8 @@ class StreamingTranscriber:
         if r.no_speech_prob > cfg.no_speech_threshold and r.avg_logprob < cfg.logprob_threshold:
             return "", {}
         if r.compression_ratio > cfg.compression_ratio_threshold:  # repetition loop even after fallback
+            return "", {}
+        if cfg.min_avg_logprob is not None and r.avg_logprob < cfg.min_avg_logprob:
             return "", {}
         return r.text.strip(), {"avg_logprob": round(float(r.avg_logprob), 4),
                                 "no_speech_prob": round(float(r.no_speech_prob), 4),

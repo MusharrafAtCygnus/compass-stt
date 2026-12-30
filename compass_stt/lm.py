@@ -239,6 +239,8 @@ def main(argv=None):
     p.add_argument("--max-tokens", type=int, default=24000, help="tokens per batch")
     p.add_argument("--heldout", type=float, default=0.01)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--init", default=None, help="start from this LM's weights (fine-tuning); its size wins")
+    p.add_argument("--warmup", type=int, default=500)
     p.add_argument("--cache", default=None, help="save/load the tokenised corpus here (.npz) to skip re-reading it")
     a = p.parse_args(argv)
 
@@ -262,7 +264,12 @@ def main(argv=None):
 
     dims = LMDims(n_vocab=tok.n_text_tokens + 1, n_ctx=a.n_ctx, n_state=a.n_state, n_head=a.n_head,
                   n_layer=a.n_layer, dropout=a.dropout)
-    lm = TokenLM(dims).to(device)
+    if a.init:
+        lm = load_lm(a.init, device, tok)
+        dims = lm.dims
+        lm.train()
+    else:
+        lm = TokenLM(dims).to(device)
     print(f"LM parameters: {sum(p.numel() for p in lm.parameters()) / 1e6:.1f}M", flush=True)
     opt = torch.optim.AdamW(lm.parameters(), lr=a.lr, betas=(0.9, 0.98), weight_decay=0.1)
     tid = tokenizer_id(tok)
@@ -275,7 +282,7 @@ def main(argv=None):
             frac = (time.time() - t0) / budget
             if frac >= 1:
                 break
-            lr = a.lr * min(1.0, (step + 1) / 500) * 0.5 * (1 + math.cos(math.pi * min(1.0, frac)))
+            lr = a.lr * min(1.0, (step + 1) / max(1, a.warmup)) * 0.5 * (1 + math.cos(math.pi * min(1.0, frac)))
             for g in opt.param_groups:
                 g["lr"] = lr
             inp, tgt = _collate(train, idx, lm.bos)
