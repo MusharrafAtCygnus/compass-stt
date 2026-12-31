@@ -127,3 +127,15 @@ def test_fused_decoding_reports_the_speech_models_own_confidence(model, tokenize
     plain = decode(model, mel, DecodingOptions(without_timestamps=True, sample_len=6))
     if fused.tokens == plain.tokens:
         assert abs(fused.avg_logprob - plain.avg_logprob) < 0.05
+
+
+def test_beam_with_ctc_survives_all_candidates_impossible(model, tokenizer, monkeypatch):
+    import compass_stt.decoding as dec
+    monkeypatch.setattr(dec, "ctc_sequence_logprob", lambda *a, **k: float("-inf"))
+    res = decode(model, torch.randn(80, 200), DecodingOptions(without_timestamps=True, beam_size=3, ctc_weight=0.3,
+                                                              sample_len=5))
+    assert isinstance(res.text, str)
+    monkeypatch.setattr(dec, "ctc_sequence_logprob", lambda *a, **k: float("nan"))
+    res = decode(model, torch.randn(80, 200), DecodingOptions(without_timestamps=True, beam_size=3, ctc_weight=0.3,
+                                                              sample_len=5))
+    assert isinstance(res.text, str)

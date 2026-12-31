@@ -311,7 +311,9 @@ class _Decoder:
                     c = ctc_sequence_logprob(ctc_lp[i], int(enc_lengths[i]), text_toks)
                     score = (1 - o.ctc_weight) * lp + o.ctc_weight * c
                     score = score / length
-                if score > best_score:
+                # the first candidate is the fallback: CTC can rate every candidate impossible (-inf,
+                # e.g. more tokens than encoder frames) or a score can be NaN
+                if best is None or score > best_score:
                     best_score, best = score, (toks, lp, length)
             toks, lp, length = best
             chosen.append(toks)
